@@ -3,30 +3,33 @@ package com.tacticalchess.overlay.overlay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
-import android.graphics.Path
+import android.graphics.RectF
 import android.view.View
 import com.tacticalchess.overlay.engine.MoveCandidate
 import com.tacticalchess.overlay.vision.BoardCalibration
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
 
+/**
+ * Touch-passthrough overlay that draws color-coded outer-rim square frames
+ * strictly in the outer 10% border of each square so MediaProjection vision
+ * always sees an unobstructed inner 60% of every square.
+ */
 class BoardArrowOverlayView(context: Context) : View(context) {
 
     private var calibration: BoardCalibration = BoardCalibration()
     private var candidates: List<MoveCandidate> = emptyList()
     private var arrowMode: Int = 3
 
-    private val shaftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val toRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
     }
-    private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
+    private val fromRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 15, 23, 42)
+        color = Color.argb(230, 15, 23, 42)
         style = Paint.Style.FILL
     }
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -53,83 +56,48 @@ class BoardArrowOverlayView(context: Context) : View(context) {
 
         val toDraw = candidates.take(arrowMode).reversed()
         for (cand in toDraw) {
-            val (fx, fy) = squareCenter(cand.fromSq, rect.left, rect.top, sqW, sqH)
-            val (tx, ty) = squareCenter(cand.toSq, rect.left, rect.top, sqW, sqH)
-
             val color = when (cand.rank) {
-                1 -> Color.argb(215, 16, 185, 129)
-                2 -> Color.argb(175, 56, 189, 248)
-                else -> Color.argb(150, 245, 158, 11)
+                1 -> Color.argb(235, 16, 185, 129) // Emerald #1 Best
+                2 -> Color.argb(200, 56, 189, 248) // Sky Blue #2 Alt
+                else -> Color.argb(180, 245, 158, 11) // Amber #3 Alt
             }
             val stroke = when (cand.rank) {
-                1 -> sqW * 0.16f
-                2 -> sqW * 0.11f
-                else -> sqW * 0.085f
+                1 -> (sqW * 0.085f).coerceAtLeast(4f)
+                2 -> (sqW * 0.065f).coerceAtLeast(3f)
+                else -> (sqW * 0.055f).coerceAtLeast(2.5f)
             }
 
-            drawArrow(canvas, fx, fy, tx, ty, color, stroke, sqW * 0.34f)
+            // Source square: dashed outer rim
+            val fromRect = squareRect(cand.fromSq, rect.left, rect.top, sqW, sqH, stroke * 0.6f)
+            fromRimPaint.color = color
+            fromRimPaint.strokeWidth = stroke * 0.85f
+            canvas.drawRoundRect(fromRect, 6f, 6f, fromRimPaint)
 
-            if (cand.rank <= 2) {
-                val label = "${cand.effectivenessPct.toInt()}%"
-                badgeTextPaint.textSize = sqW * 0.24f
-                val bx = tx
-                val by = ty - sqH * 0.22f
-                val padX = sqW * 0.24f
-                val padY = sqH * 0.15f
-                canvas.drawRoundRect(
-                    bx - padX,
-                    by - padY,
-                    bx + padX,
-                    by + padY,
-                    12f,
-                    12f,
-                    badgeBgPaint
-                )
-                val baseline = by - (badgeTextPaint.descent() + badgeTextPaint.ascent()) / 2f
-                canvas.drawText(label, bx, baseline, badgeTextPaint)
-            }
+            // Destination square: solid outer rim
+            val toRect = squareRect(cand.toSq, rect.left, rect.top, sqW, sqH, stroke * 0.6f)
+            toRimPaint.color = color
+            toRimPaint.strokeWidth = stroke
+            canvas.drawRoundRect(toRect, 6f, 6f, toRimPaint)
+
+            // Compact rank tag strictly on the top rim of the destination square
+            val tagW = sqW * 0.34f
+            val tagH = sqH * 0.20f
+            val tagRect = RectF(toRect.left, toRect.top, toRect.left + tagW, toRect.top + tagH)
+            canvas.drawRoundRect(tagRect, 4f, 4f, badgeBgPaint)
+            badgeTextPaint.color = color
+            badgeTextPaint.textSize = sqH * 0.16f
+            val baseline = tagRect.centerY() - (badgeTextPaint.descent() + badgeTextPaint.ascent()) / 2f
+            canvas.drawText("#${cand.rank}", tagRect.centerX(), baseline, badgeTextPaint)
         }
     }
 
-    private fun squareCenter(sq: Int, left: Float, top: Float, sqW: Float, sqH: Float): Pair<Float, Float> {
+    private fun squareRect(sq: Int, left: Float, top: Float, sqW: Float, sqH: Float, inset: Float): RectF {
         val rank = sq / 8
         val file = sq % 8
         val screenRow = if (calibration.playerIsWhite) rank else 7 - rank
         val screenCol = if (calibration.playerIsWhite) file else 7 - file
-        return (left + (screenCol + 0.5f) * sqW) to (top + (screenRow + 0.5f) * sqH)
-    }
-
-    private fun drawArrow(
-        canvas: Canvas,
-        fx: Float,
-        fy: Float,
-        tx: Float,
-        ty: Float,
-        color: Int,
-        strokeWidth: Float,
-        headLen: Float
-    ) {
-        val angle = atan2((ty - fy).toDouble(), (tx - fx).toDouble())
-        val endX = tx - (headLen * 0.65f * cos(angle)).toFloat()
-        val endY = ty - (headLen * 0.65f * sin(angle)).toFloat()
-
-        shaftPaint.color = color
-        shaftPaint.strokeWidth = strokeWidth
-        canvas.drawLine(fx, fy, endX, endY, shaftPaint)
-
-        headPaint.color = color
-        val path = Path().apply {
-            moveTo(tx, ty)
-            lineTo(
-                tx - (headLen * cos(angle - Math.PI / 6.0)).toFloat(),
-                ty - (headLen * sin(angle - Math.PI / 6.0)).toFloat()
-            )
-            lineTo(
-                tx - (headLen * cos(angle + Math.PI / 6.0)).toFloat(),
-                ty - (headLen * sin(angle + Math.PI / 6.0)).toFloat()
-            )
-            close()
-        }
-        canvas.drawPath(path, headPaint)
+        val l = left + screenCol * sqW + inset
+        val t = top + screenRow * sqH + inset
+        return RectF(l, t, l + sqW - inset * 2f, t + sqH - inset * 2f)
     }
 }
