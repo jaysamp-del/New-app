@@ -16,6 +16,12 @@ data class ChessMove(
     }
 }
 
+data class RescanRecovery(
+    val board: ChessBoard,
+    val recoveredMoves: List<ChessMove>,
+    val mode: String
+)
+
 enum class GameStatus {
     ONGOING,
     CHECKMATE_WHITE_WINS,
@@ -132,6 +138,135 @@ data class ChessBoard(
         sb.append(if (enPassantSq in 0..63) squareToAlgebraic(enPassantSq) else "-")
         sb.append(" $halfMoveClock $fullMoveNumber")
         return sb.toString()
+    }
+
+    fun recoverFromScan(scanned: CharArray, fallbackWhiteToMove: Boolean): RescanRecovery {
+        val baseMatches = colorOccMatches(board, scanned)
+        if (baseMatches == 64) {
+            return RescanRecovery(this, emptyList(), "IN_SYNC")
+        }
+
+        val legal1 = generateLegalMoves()
+        var best1Move: ChessMove? = null
+        var best1Board: ChessBoard? = null
+        var best1Color = -1
+        var best1Exact = -1
+
+        for (m in legal1) {
+            val next = makeMove(m)
+            val cMatch = colorOccMatches(next.board, scanned)
+            val eMatch = pieceExactMatches(next.board, scanned) +
+                if (m.promotion == 'Q' || m.promotion == 'q') 1 else 0
+            if (cMatch > best1Color || (cMatch == best1Color && eMatch > best1Exact)) {
+                best1Color = cMatch
+                best1Exact = eMatch
+                best1Move = m
+                best1Board = next
+            }
+        }
+        if (best1Move != null && best1Board != null && best1Color >= 63 && best1Color > baseMatches) {
+            return RescanRecovery(best1Board, listOf(best1Move), "1PLY")
+        }
+
+        var best2Moves: List<ChessMove>? = null
+        var best2Board: ChessBoard? = null
+        var best2Color = -1
+        var best2Exact = -1
+
+        for (m1 in legal1) {
+            val b1 = makeMove(m1)
+            for (m2 in b1.generateLegalMoves()) {
+                val b2 = b1.makeMove(m2)
+                val cMatch = colorOccMatches(b2.board, scanned)
+                if (cMatch < 63 || cMatch <= baseMatches) continue
+                val eMatch = pieceExactMatches(b2.board, scanned) +
+                    (if (m1.promotion == 'Q' || m1.promotion == 'q') 1 else 0) +
+                    (if (m2.promotion == 'Q' || m2.promotion == 'q') 1 else 0)
+                if (cMatch > best2Color || (cMatch == best2Color && eMatch > best2Exact)) {
+                    best2Color = cMatch
+                    best2Exact = eMatch
+                    best2Moves = listOf(m1, m2)
+                    best2Board = b2
+                }
+            }
+        }
+        if (best2Moves != null && best2Board != null) {
+            return RescanRecovery(best2Board, best2Moves, "2PLY")
+        }
+
+        return RescanRecovery(fromRescan(scanned, fallbackWhiteToMove), emptyList(), "FULL_RESCAN")
+    }
+
+    fun fromRescan(scanned: CharArray, preferredWhiteToMove: Boolean): ChessBoard {
+        val clean = CharArray(64) { i -> if (i < scanned.size) scanned[i] else '.' }
+
+        // Prevent illegal pawns on rank 8 (0..7) or rank 1 (56..63) from crashing Stockfish
+        for (sq in 0..63) {
+            val rank = sq / 8
+            if ((rank == 0 || rank == 7) && (clean[sq] == 'P' || clean[sq] == 'p')) {
+                val prev = board[sq]
+                val isWhite = clean[sq] == 'P'
+                clean[sq] = if (prev != '.' && isWhitePiece(prev) == isWhite && prev.lowercaseChar() != 'p') {
+                    prev
+                } else if (isWhite) {
+                    'R'
+                } else {
+                    'r'
+                }
+            }
+        }
+
+        val castleSb = StringBuilder()
+        if (clean[60] == 'K' && clean[63] == 'R') castleSb.append('K')
+        if (clean[60] == 'K' && clean[56] == 'R') castleSb.append('Q')
+        if (clean[4] == 'k' && clean[7] == 'r') castleSb.append('k')
+        if (clean[4] == 'k' && clean[0] == 'r') castleSb.append('q')
+
+        val candidate = ChessBoard(
+            board = clean,
+            whiteToMove = preferredWhiteToMove,
+            castling = castleSb.toString(),
+            enPassantSq = -1,
+            halfMoveClock = 0,
+            fullMoveNumber = fullMoveNumber
+        )
+
+        // Never send Stockfish a FEN where the non-moving side's king can be captured immediately
+        return if (candidate.isInCheck(white = !preferredWhiteToMove) &&
+            !candidate.isInCheck(white = preferredWhiteToMove)
+        ) {
+            candidate.copy(whiteToMove = !preferredWhiteToMove)
+        } else {
+            candidate
+        }
+    }
+
+    fun withFlippedTurnSafe(): ChessBoard {
+        val targetWhite = !whiteToMove
+        val candidate = copy(whiteToMove = targetWhite, enPassantSq = -1)
+        return if (candidate.isInCheck(white = !targetWhite)) this else candidate
+    }
+
+    private fun squareBucket(c: Char): Int = when {
+        c == '.' -> 0
+        isWhitePiece(c) -> 1
+        else -> 2
+    }
+
+    private fun colorOccMatches(a: CharArray, b: CharArray): Int {
+        var matches = 0
+        for (i in 0..63) {
+            if (squareBucket(a[i]) == squareBucket(b[i])) matches++
+        }
+        return matches
+    }
+
+    private fun pieceExactMatches(a: CharArray, b: CharArray): Int {
+        var matches = 0
+        for (i in 0..63) {
+            if (a[i] == b[i]) matches++
+        }
+        return matches
     }
 
     fun findKing(white: Boolean): Int {
