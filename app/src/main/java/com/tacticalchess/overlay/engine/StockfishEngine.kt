@@ -78,11 +78,21 @@ class StockfishEngine(private val context: Context) {
 
     suspend fun analyze(board: ChessBoard, moveTimeMs: Int = 450): AnalysisSnapshot = withContext(Dispatchers.IO) {
         mutex.withLock {
+            if (board.gameStatus() != com.tacticalchess.overlay.chess.GameStatus.ONGOING) {
+                return@withLock AnalysisSnapshot(board.toFen(), 0, engineLabel, 0, null, emptyList())
+            }
+            if (!board.isEngineLegalPosition()) {
+                Log.w(TAG, "Skipping native UCI for non-standard/forced-turn FEN: ${board.toFen()}")
+                return@withLock analyzeFallback(board)
+            }
             if (isNativeReady && process?.isAlive == true) {
                 try {
                     return@withLock analyzeNativeLocked(board, moveTimeMs)
                 } catch (e: Exception) {
                     Log.e(TAG, "Native Stockfish error during search, using fallback", e)
+                    if (process?.isAlive != true) {
+                        stopLocked()
+                    }
                 }
             }
             analyzeFallback(board)
@@ -91,27 +101,72 @@ class StockfishEngine(private val context: Context) {
 
     private fun analyzeNativeLocked(board: ChessBoard, moveTimeMs: Int): AnalysisSnapshot {
         val fen = board.toFen()
+        val proc = process
+        val br = reader
+        if (proc == null || !proc.isAlive || br == null) {
+            isNativeReady = false
+            return analyzeFallback(board)
+        }
+
         sendLine("position fen $fen")
         sendLine("go movetime $moveTimeMs")
+
+        // Watchdog ensures readLine() can never stall the overlay mutex indefinitely
+        val searchDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val watchdog = Thread {
+            try {
+                Thread.sleep((moveTimeMs + 2500L).coerceAtLeast(3000L))
+                if (!searchDone.get()) {
+                    Log.w(TAG, "Stockfish search watchdog triggered; sending stop")
+                    try {
+                        sendLine("stop")
+                    } catch (_: Exception) {
+                    }
+                    Thread.sleep(1000L)
+                    if (!searchDone.get()) {
+                        Log.e(TAG, "Stockfish did not respond to stop; destroying process")
+                        try {
+                            proc.destroyForcibly()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
 
         data class RawPv(val rank: Int, val depth: Int, val cp: Int, val mate: Int?, val pv: List<String>)
         val pvMap = LinkedHashMap<Int, RawPv>()
         var maxDepth = 1
+        var sawBestMove = false
 
-        val br = reader ?: return analyzeFallback(board)
-        var line: String?
-        while (br.readLine().also { line = it } != null) {
-            val l = line ?: break
-            if (l.startsWith("info ") && l.contains(" pv ") && l.contains(" score ")) {
-                val parsed = parseInfoLine(l)
-                if (parsed != null) {
-                    pvMap[parsed.rank] = RawPv(parsed.rank, parsed.depth, parsed.cp, parsed.mate, parsed.pv)
-                    if (parsed.depth > maxDepth) maxDepth = parsed.depth
+        try {
+            var line: String?
+            while (br.readLine().also { line = it } != null) {
+                val l = line ?: break
+                if (l.startsWith("info ") && l.contains(" pv ") && l.contains(" score ")) {
+                    val parsed = parseInfoLine(l)
+                    if (parsed != null) {
+                        pvMap[parsed.rank] = RawPv(parsed.rank, parsed.depth, parsed.cp, parsed.mate, parsed.pv)
+                        if (parsed.depth > maxDepth) maxDepth = parsed.depth
+                    }
+                }
+                if (l.startsWith("bestmove ")) {
+                    sawBestMove = true
+                    break
                 }
             }
-            if (l.startsWith("bestmove ")) break
+        } finally {
+            searchDone.set(true)
+            watchdog.interrupt()
         }
 
+        if (!sawBestMove && !proc.isAlive) {
+            stopLocked()
+        }
         if (pvMap.isEmpty()) return analyzeFallback(board)
 
         val sorted = pvMap.values.sortedBy { it.rank }

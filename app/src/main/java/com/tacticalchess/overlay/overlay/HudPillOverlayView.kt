@@ -61,6 +61,8 @@ class HudPillOverlayView(
 
         headerStatus = TextView(context).apply {
             text = "HUD v3 | Ready"
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.rgb(226, 232, 240))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
@@ -79,8 +81,10 @@ class HudPillOverlayView(
             }
         }
 
-        val toggleBtn = makeChip("-") {
+        lateinit var toggleBtn: TextView
+        toggleBtn = makeChip("-") {
             collapsed = !collapsed
+            toggleBtn.text = if (collapsed) "+" else "-"
             candidatesContainer.visibility = if (collapsed) View.GONE else View.VISIBLE
             lastMoveFeedback.visibility = if (collapsed) View.GONE else View.VISIBLE
         }
@@ -111,6 +115,8 @@ class HudPillOverlayView(
 
         lastMoveFeedback = TextView(context).apply {
             text = "Tap Grid to align board, then play a bot move"
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.rgb(148, 163, 184))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setPadding(0, dp(3), 0, dp(4))
@@ -177,7 +183,7 @@ class HudPillOverlayView(
             }
 
             candidatesContainer.removeAllViews()
-            if (snapshot != null) {
+            if (snapshot != null && snapshot.candidates.isNotEmpty()) {
                 evalBadge.text = EvalMath.formatScore(snapshot.whiteEvalCp, snapshot.whiteMateIn)
                 val playerCp = if (playerIsWhite) snapshot.whiteEvalCp else -snapshot.whiteEvalCp
                 val color = when {
@@ -238,6 +244,9 @@ class HudPillOverlayView(
                     row.addView(winTv)
                     candidatesContainer.addView(row)
                 }
+            } else {
+                evalBadge.text = "--"
+                evalBadge.setTextColor(Color.rgb(148, 163, 184))
             }
         }
     }

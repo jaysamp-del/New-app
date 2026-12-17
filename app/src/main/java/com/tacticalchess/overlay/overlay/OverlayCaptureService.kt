@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -65,6 +66,21 @@ object OverlayRuntimeState {
     }
 }
 
+private data class RawScreenCapture(
+    val pixels: ByteArray,
+    val width: Int,
+    val height: Int,
+    val pixelStride: Int,
+    val rowStride: Int
+)
+
+private data class HistoryEntry(
+    val board: ChessBoard,
+    val uciCount: Int,
+    val sanCount: Int,
+    val telemetryCount: Int
+)
+
 class OverlayCaptureService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -74,7 +90,7 @@ class OverlayCaptureService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var stockfish: StockfishEngine
     private lateinit var historyDb: HistoryDatabase
-    private val visionTracker = BoardVisionTracker()
+    private val visionTracker = BoardVisionTracker { msg -> Log.i(VISION_TAG, msg) }
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -84,6 +100,7 @@ class OverlayCaptureService : Service() {
     private var arrowView: BoardArrowOverlayView? = null
     private var pillView: HudPillOverlayView? = null
     private var pillParams: WindowManager.LayoutParams? = null
+    @Volatile
     private var calibratorView: BoardCalibratorView? = null
 
     private var calibration = BoardCalibration()
@@ -92,11 +109,12 @@ class OverlayCaptureService : Service() {
     private var arrowMode = 3
 
     private var currentBoard = ChessBoard.startingPosition()
-    private val boardHistory = ArrayList<ChessBoard>()
+    private val boardHistory = ArrayList<HistoryEntry>()
     private val uciHistory = ArrayList<String>()
     private val sanHistory = ArrayList<String>()
     private val moveTelemetry = ArrayList<MoveTelemetryRecord>()
     private var lastSnapshot: AnalysisSnapshot? = null
+    private var lastRawCapture: RawScreenCapture? = null
     private var lastExtractedFrame: BoardFrame? = null
     private var lastFeedback = "Align grid once, then start an offline bot game"
 
@@ -112,8 +130,12 @@ class OverlayCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            saveCurrentGameIfNeeded()
-            stopSelf()
+            scope.launch {
+                stateMutex.withLock {
+                    saveCurrentGameIfNeededLocked()
+                }
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
 
@@ -190,13 +212,18 @@ class OverlayCaptureService : Service() {
         val capW = (bounds.width() / 2).coerceAtLeast(360)
         val capH = (bounds.height() / 2).coerceAtLeast(640)
         val densityDpi = resources.displayMetrics.densityDpi
+        Log.i(SERVICE_TAG, "MediaProjection display=${bounds.width()}x${bounds.height()} capture=${capW}x${capH}")
 
         imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
 
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                saveCurrentGameIfNeeded()
-                stopSelf()
+                scope.launch {
+                    stateMutex.withLock {
+                        saveCurrentGameIfNeededLocked()
+                    }
+                    stopSelf()
+                }
             }
         }, mainHandler)
 
@@ -225,7 +252,12 @@ class OverlayCaptureService : Service() {
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT
-                )
+                ).apply {
+                    // Extend into display cutout and ignore system bar insets so overlay coordinates
+                    // align 1:1 with MediaProjection physical display coordinates on S25 Ultra (API 35).
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    fitInsetsTypes = 0
+                }
                 windowManager.addView(av, arrowParams)
                 arrowView = av
             }
@@ -246,7 +278,7 @@ class OverlayCaptureService : Service() {
                     onNewGameClick = {
                         scope.launch {
                             stateMutex.withLock {
-                                saveCurrentGameIfNeeded()
+                                saveCurrentGameIfNeededLocked()
                                 resetGameStateLocked()
                             }
                         }
@@ -261,19 +293,27 @@ class OverlayCaptureService : Service() {
                         scope.launch { togglePlayerSide() }
                     },
                     onCycleArrowsClick = {
-                        arrowMode = when (arrowMode) {
-                            3 -> 1
-                            1 -> 0
-                            else -> 3
+                        scope.launch {
+                            stateMutex.withLock {
+                                arrowMode = when (arrowMode) {
+                                    3 -> 1
+                                    1 -> 0
+                                    else -> 3
+                                }
+                                refreshUiLocked()
+                            }
                         }
-                        refreshUi()
                     },
                     onUndoClick = {
                         scope.launch { undoLastPly() }
                     },
                     onSaveAndStopClick = {
-                        saveCurrentGameIfNeeded()
-                        stopSelf()
+                        scope.launch {
+                            stateMutex.withLock {
+                                saveCurrentGameIfNeededLocked()
+                            }
+                            stopSelf()
+                        }
                     }
                 )
                 val bounds = windowManager.currentWindowMetrics.bounds
@@ -309,8 +349,20 @@ class OverlayCaptureService : Service() {
                             BoardCalibration.save(applicationContext, newCal)
                             visionTracker.reset()
                             lastExtractedFrame = null
-                            lastFeedback = "Board locked (${if (newCal.playerIsWhite) "White" else "Black"}). Reading moves."
-                            refreshUi()
+                            Log.i(
+                                SERVICE_TAG,
+                                "Grid locked: L=${newCal.leftNorm} T=${newCal.topNorm} R=${newCal.rightNorm} B=${newCal.bottomNorm} white=${newCal.playerIsWhite}"
+                            )
+                            // Re-extract immediately after calibrator closes so static screens calibrate right away
+                            val cleanFrame = acquireCleanBoardFrameLocked(hideArrows = true)
+                            if (cleanFrame != null) {
+                                lastExtractedFrame = cleanFrame
+                                visionTracker.calibrateFromBoard(currentBoard, cleanFrame)
+                                lastFeedback = "Board locked & synced (${if (newCal.playerIsWhite) "White" else "Black"})."
+                            } else {
+                                lastFeedback = "Board locked (${if (newCal.playerIsWhite) "White" else "Black"}). Waiting for frame."
+                            }
+                            refreshUiLocked()
                         }
                     }
                 },
@@ -323,7 +375,11 @@ class OverlayCaptureService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
-            )
+            ).apply {
+                // Match arrowView & MediaProjection full physical screen coordinates 1:1
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            }
             windowManager.addView(cv, params)
             calibratorView = cv
         }
@@ -347,48 +403,66 @@ class OverlayCaptureService : Service() {
         }
     }
 
+    private fun pushHistoryEntryLocked() {
+        boardHistory.add(
+            HistoryEntry(
+                board = currentBoard,
+                uciCount = uciHistory.size,
+                sanCount = sanHistory.size,
+                telemetryCount = moveTelemetry.size
+            )
+        )
+    }
+
     private suspend fun resetGameStateLocked() {
         currentBoard = ChessBoard.startingPosition()
         boardHistory.clear()
-        boardHistory.add(currentBoard)
         uciHistory.clear()
         sanHistory.clear()
         moveTelemetry.clear()
+        pushHistoryEntryLocked()
         visionTracker.reset()
         lastExtractedFrame = null
         lastFeedback = "New game ready (${if (calibration.playerIsWhite) "White" else "Black"})"
         lastSnapshot = analyzeSafely(currentBoard)
-        refreshUi()
+        refreshUiLocked()
     }
 
     private suspend fun undoLastPly() {
         stateMutex.withLock {
-            if (boardHistory.size <= 1) return@withLock
+            if (boardHistory.size <= 1) {
+                lastFeedback = "Nothing to undo"
+                refreshUiLocked()
+                return@withLock
+            }
             boardHistory.removeAt(boardHistory.lastIndex)
-            currentBoard = boardHistory.last()
-            if (uciHistory.isNotEmpty()) uciHistory.removeAt(uciHistory.lastIndex)
-            if (sanHistory.isNotEmpty()) sanHistory.removeAt(sanHistory.lastIndex)
-            if (moveTelemetry.isNotEmpty()) moveTelemetry.removeAt(moveTelemetry.lastIndex)
-            lastFeedback = "Undid last move"
+            val restored = boardHistory.last()
+            currentBoard = restored.board
+            while (uciHistory.size > restored.uciCount) uciHistory.removeAt(uciHistory.lastIndex)
+            while (sanHistory.size > restored.sanCount) sanHistory.removeAt(sanHistory.lastIndex)
+            while (moveTelemetry.size > restored.telemetryCount) moveTelemetry.removeAt(moveTelemetry.lastIndex)
+
+            visionTracker.commitFrame(lastExtractedFrame)
+            lastFeedback = "Undid last step"
             lastSnapshot = analyzeSafely(currentBoard)
-            refreshUi()
+            refreshUiLocked()
         }
     }
 
     private suspend fun flipTurn() {
         stateMutex.withLock {
-            val flipped = currentBoard.withFlippedTurnSafe()
-            if (flipped == currentBoard) {
-                lastFeedback = "Cannot flip turn: opponent king would be in check"
-                refreshUi()
-                return@withLock
-            }
-            currentBoard = flipped
-            boardHistory.add(currentBoard)
+            currentBoard = currentBoard.withFlippedTurnSafe()
+            pushHistoryEntryLocked()
+            visionTracker.commitFrame(lastExtractedFrame)
             lastSnapshot = analyzeSafely(currentBoard)
             val turnLabel = if (currentBoard.whiteToMove) "White" else "Black"
-            lastFeedback = "Turn set to $turnLabel"
-            refreshUi()
+            lastFeedback = if (currentBoard.isEngineLegalPosition()) {
+                "Turn set to $turnLabel"
+            } else {
+                "Turn forced to $turnLabel (check conflict — tap Refresh if board off)"
+            }
+            Log.i(SERVICE_TAG, "Manual Turn override -> $turnLabel (legal=${currentBoard.isEngineLegalPosition()})")
+            refreshUiLocked()
         }
     }
 
@@ -399,9 +473,16 @@ class OverlayCaptureService : Service() {
             BoardCalibration.save(applicationContext, calibration)
             visionTracker.reset()
             lastExtractedFrame = null
-            lastFeedback = "Side switched to ${if (newIsWhite) "White" else "Black"}. Recalibrating."
+            val frame = extractFromLatestOrCachedLocked()
+            if (frame != null) {
+                lastExtractedFrame = frame
+                visionTracker.calibrateFromBoard(currentBoard, frame)
+                lastFeedback = "Side switched to ${if (newIsWhite) "White" else "Black"} & synced."
+            } else {
+                lastFeedback = "Side switched to ${if (newIsWhite) "White" else "Black"}. Recalibrating."
+            }
             lastSnapshot = analyzeSafely(currentBoard)
-            refreshUi()
+            refreshUiLocked()
         }
     }
 
@@ -409,15 +490,13 @@ class OverlayCaptureService : Service() {
         stateMutex.withLock {
             if (calibratorView != null) return@withLock
 
-            setArrowOverlayVisible(false)
-            delay(180L)
-            val freshFrame = captureSingleFrame()
-            setArrowOverlayVisible(true)
+            lastFeedback = "Refreshing board..."
+            refreshUiLocked()
 
-            val frame = freshFrame ?: lastExtractedFrame
+            val frame = acquireCleanBoardFrameLocked(hideArrows = true)
             if (frame == null) {
                 lastFeedback = "Refresh failed: no screen frame yet. Try again."
-                refreshUi()
+                refreshUiLocked()
                 return@withLock
             }
             lastExtractedFrame = frame
@@ -426,7 +505,7 @@ class OverlayCaptureService : Service() {
                 visionTracker.calibrateFromBoard(currentBoard, frame)
                 lastSnapshot = analyzeSafely(currentBoard)
                 lastFeedback = "Board calibrated (${if (calibration.playerIsWhite) "White" else "Black"}). Ready."
-                refreshUi()
+                refreshUiLocked()
                 return@withLock
             }
 
@@ -441,6 +520,7 @@ class OverlayCaptureService : Service() {
             fallbackWhiteToMove = calibration.playerIsWhite
         )
         val prefix = if (isAuto) "Auto-synced" else "Refreshed"
+        Log.i(SERVICE_TAG, "$prefix recovery mode=${recovery.mode} moves=${recovery.recoveredMoves.map { it.toUci() }}")
 
         when (recovery.mode) {
             "1PLY", "2PLY" -> {
@@ -449,28 +529,90 @@ class OverlayCaptureService : Service() {
                 }
                 val countLabel = if (recovery.recoveredMoves.size == 1) "1 move" else "2 moves"
                 lastFeedback = "$prefix $countLabel | $lastFeedback"
-                refreshUi()
+                refreshUiLocked()
+            }
+            "1PLY_FLIPPED" -> {
+                currentBoard = currentBoard.withFlippedTurnSafe()
+                pushHistoryEntryLocked()
+                for (move in recovery.recoveredMoves) {
+                    applyDetectedMoveLocked(move)
+                }
+                lastFeedback = "$prefix turn + 1 move | $lastFeedback"
+                refreshUiLocked()
             }
             "IN_SYNC" -> {
                 if (!isAuto) {
                     lastSnapshot = analyzeSafely(currentBoard)
                     val turnLabel = if (currentBoard.whiteToMove) "White" else "Black"
                     lastFeedback = "Board in sync ($turnLabel to move). Tap Turn if needed."
-                    refreshUi()
+                    refreshUiLocked()
                 }
             }
             else -> {
                 currentBoard = recovery.board
-                boardHistory.add(currentBoard)
+                pushHistoryEntryLocked()
                 lastSnapshot = analyzeSafely(currentBoard)
                 val turnLabel = if (currentBoard.whiteToMove) "White" else "Black"
-                lastFeedback = "$prefix full board ($turnLabel to move). Tap Turn if needed."
-                refreshUi()
+                val statusNote = when (currentBoard.gameStatus()) {
+                    GameStatus.CHECKMATE_WHITE_WINS -> "Checkmate (White wins)"
+                    GameStatus.CHECKMATE_BLACK_WINS -> "Checkmate (Black wins)"
+                    GameStatus.STALEMATE -> "Stalemate"
+                    GameStatus.DRAW_FIFTY_MOVE -> "50-move draw"
+                    GameStatus.ONGOING -> "$turnLabel to move"
+                }
+                lastFeedback = "$prefix full board ($statusNote). Tap Turn if needed."
+                refreshUiLocked()
             }
         }
     }
 
-    private fun captureSingleFrame(): BoardFrame? {
+    /**
+     * Hides the arrow overlay briefly, drains any stale queued frame, waits for SurfaceFlinger
+     * to push a clean frame (triggered by HUD redraw / overlay hide), restores arrows, and
+     * falls back to re-extracting from the cached raw screen buffer if the screen was static.
+     */
+    private suspend fun acquireCleanBoardFrameLocked(hideArrows: Boolean): BoardFrame? {
+        if (hideArrows) {
+            setArrowOverlayVisible(false)
+        }
+        try {
+            // Allow UI thread to hide arrowView before draining stale frame
+            delay(40L)
+            drainImageReader()
+            // Nudge pillView to invalidate so VirtualDisplay emits a fresh frame even on a static screen
+            mainHandler.post { pillView?.invalidate() }
+            var freshRaw: RawScreenCapture? = null
+            for (attempt in 0 until 5) {
+                delay(60L)
+                freshRaw = captureRawScreen()
+                if (freshRaw != null) break
+            }
+            val raw = freshRaw ?: lastRawCapture ?: return lastExtractedFrame
+            lastRawCapture = raw
+            return visionTracker.extractBoardFrame(
+                pixels = raw.pixels,
+                imgW = raw.width,
+                imgH = raw.height,
+                pixelStride = raw.pixelStride,
+                rowStride = raw.rowStride,
+                cal = calibration
+            )
+        } finally {
+            if (hideArrows) {
+                setArrowOverlayVisible(true)
+            }
+        }
+    }
+
+    private fun drainImageReader() {
+        val reader = imageReader ?: return
+        try {
+            reader.acquireLatestImage()?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun captureRawScreen(): RawScreenCapture? {
         val reader = imageReader ?: return null
         val image = try {
             reader.acquireLatestImage()
@@ -480,18 +622,44 @@ class OverlayCaptureService : Service() {
 
         return try {
             val plane = image.planes[0]
-            visionTracker.extractBoardFrame(
-                buffer = plane.buffer,
-                imgW = image.width,
-                imgH = image.height,
+            val buf = plane.buffer
+            val size = buf.remaining()
+            val reuse = lastRawCapture?.pixels
+            val bytes = if (reuse != null && reuse.size == size) reuse else ByteArray(size)
+            buf.get(bytes)
+            RawScreenCapture(
+                pixels = bytes,
+                width = image.width,
+                height = image.height,
                 pixelStride = plane.pixelStride,
-                rowStride = plane.rowStride,
-                cal = calibration
+                rowStride = plane.rowStride
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(SERVICE_TAG, "captureRawScreen error: ${e.message}")
             null
         } finally {
             image.close()
+        }
+    }
+
+    private fun extractFromLatestOrCachedLocked(): BoardFrame? {
+        val freshRaw = captureRawScreen()
+        if (freshRaw != null) {
+            lastRawCapture = freshRaw
+        }
+        val raw = freshRaw ?: lastRawCapture ?: return lastExtractedFrame
+        return try {
+            visionTracker.extractBoardFrame(
+                pixels = raw.pixels,
+                imgW = raw.width,
+                imgH = raw.height,
+                pixelStride = raw.pixelStride,
+                rowStride = raw.rowStride,
+                cal = calibration
+            )
+        } catch (e: Exception) {
+            Log.w(SERVICE_TAG, "extractBoardFrame error: ${e.message}")
+            null
         }
     }
 
@@ -499,20 +667,17 @@ class OverlayCaptureService : Service() {
         captureJob?.cancel()
         captureJob = scope.launch {
             while (isActive) {
-                delay(450L)
+                delay(350L)
                 if (calibratorView != null) continue
                 stateMutex.withLock {
                     if (calibratorView != null) return@withLock
-                    val fresh = captureSingleFrame()
-                    if (fresh != null) {
-                        lastExtractedFrame = fresh
-                    }
-                    val frame = fresh ?: lastExtractedFrame ?: return@withLock
+                    val frame = extractFromLatestOrCachedLocked() ?: return@withLock
+                    lastExtractedFrame = frame
                     when (val res = visionTracker.processFrame(currentBoard, frame)) {
                         is VisionResult.Calibrated -> {
                             val sideLabel = if (calibration.playerIsWhite) "White" else "Black"
                             lastFeedback = "Board synced ($sideLabel). Ready."
-                            refreshUi()
+                            refreshUiLocked()
                         }
                         is VisionResult.MovesDetected -> {
                             for (move in res.moves) {
@@ -530,10 +695,14 @@ class OverlayCaptureService : Service() {
     }
 
     private suspend fun analyzeSafely(board: ChessBoard): AnalysisSnapshot? {
-        return if (board.gameStatus() != GameStatus.ONGOING) {
-            null
-        } else {
+        if (board.gameStatus() != GameStatus.ONGOING) {
+            return null
+        }
+        return try {
             stockfish.analyze(board, moveTimeMs)
+        } catch (e: Exception) {
+            Log.e(SERVICE_TAG, "analyzeSafely failed", e)
+            null
         }
     }
 
@@ -588,9 +757,9 @@ class OverlayCaptureService : Service() {
         )
 
         currentBoard = nextBoard
-        boardHistory.add(currentBoard)
         uciHistory.add(uci)
         sanHistory.add(san)
+        pushHistoryEntryLocked()
         lastSnapshot = nextSnap
 
         val who = if (isPlayerMove) "You" else "Bot"
@@ -601,10 +770,10 @@ class OverlayCaptureService : Service() {
             GameStatus.DRAW_FIFTY_MOVE -> "$who played $san | 50-move draw"
             GameStatus.ONGOING -> "$who played $san | ${effPct.toInt()}% ($label)"
         }
-        refreshUi()
+        refreshUiLocked()
     }
 
-    private fun refreshUi() {
+    private fun refreshUiLocked() {
         val turn = if (currentBoard.whiteToMove) "White to move" else "Black to move"
         val ply = uciHistory.size
         val status = "HUD v3 | Ply $ply | $turn"
@@ -617,7 +786,7 @@ class OverlayCaptureService : Service() {
         arrowView?.updateState(calCopy, snap?.candidates ?: emptyList(), mode)
     }
 
-    private fun saveCurrentGameIfNeeded() {
+    private fun saveCurrentGameIfNeededLocked() {
         if (moveTelemetry.isEmpty()) return
         val playerMoves = moveTelemetry.filter { it.isPlayerMove }
         val avgEff = if (playerMoves.isNotEmpty()) {
@@ -700,5 +869,7 @@ class OverlayCaptureService : Service() {
         const val EXTRA_MOVE_TIME_MS = "move_time_ms"
         private const val CHANNEL_ID = "chess_hud_capture_channel"
         private const val NOTIF_ID = 4201
+        private const val SERVICE_TAG = "ChessHudService"
+        private const val VISION_TAG = "ChessHudVision"
     }
 }

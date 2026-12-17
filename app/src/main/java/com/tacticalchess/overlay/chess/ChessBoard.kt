@@ -194,6 +194,29 @@ data class ChessBoard(
             return RescanRecovery(best2Board, best2Moves, "2PLY")
         }
 
+        // If the side-to-move drifted by 1 ply, check if flipping turn yields an exact 64/64 single-move match
+        val flippedBase = copy(whiteToMove = !whiteToMove, enPassantSq = -1)
+        if (flippedBase.isEngineLegalPosition()) {
+            var bestFlipMove: ChessMove? = null
+            var bestFlipBoard: ChessBoard? = null
+            var bestFlipExact = -1
+            for (m in flippedBase.generateLegalMoves()) {
+                val next = flippedBase.makeMove(m)
+                if (colorOccMatches(next.board, scanned) == 64) {
+                    val eMatch = pieceExactMatches(next.board, scanned) +
+                        if (m.promotion == 'Q' || m.promotion == 'q') 1 else 0
+                    if (eMatch > bestFlipExact) {
+                        bestFlipExact = eMatch
+                        bestFlipMove = m
+                        bestFlipBoard = next
+                    }
+                }
+            }
+            if (bestFlipMove != null && bestFlipBoard != null) {
+                return RescanRecovery(bestFlipBoard, listOf(bestFlipMove), "1PLY_FLIPPED")
+            }
+        }
+
         return RescanRecovery(fromRescan(scanned, fallbackWhiteToMove), emptyList(), "FULL_RESCAN")
     }
 
@@ -231,7 +254,7 @@ data class ChessBoard(
             fullMoveNumber = fullMoveNumber
         )
 
-        // Never send Stockfish a FEN where the non-moving side's king can be captured immediately
+        // Prefer a side-to-move where the non-moving side's king is not immediately capturable
         return if (candidate.isInCheck(white = !preferredWhiteToMove) &&
             !candidate.isInCheck(white = preferredWhiteToMove)
         ) {
@@ -241,10 +264,28 @@ data class ChessBoard(
         }
     }
 
+    /**
+     * Manual turn override: always flips the side to move (clearing en passant),
+     * even if a noisy rescan left the opponent king appearing in check.
+     */
     fun withFlippedTurnSafe(): ChessBoard {
-        val targetWhite = !whiteToMove
-        val candidate = copy(whiteToMove = targetWhite, enPassantSq = -1)
-        return if (candidate.isInCheck(white = !targetWhite)) this else candidate
+        return copy(whiteToMove = !whiteToMove, enPassantSq = -1)
+    }
+
+    /**
+     * Returns true iff this board can safely be sent to native UCI Stockfish
+     * (both kings present, no pawns on rank 1 or 8, and non-moving king not in check).
+     */
+    fun isEngineLegalPosition(): Boolean {
+        if (findKing(true) < 0 || findKing(false) < 0) return false
+        for (sq in 0..7) {
+            if (board[sq] == 'P' || board[sq] == 'p') return false
+        }
+        for (sq in 56..63) {
+            if (board[sq] == 'P' || board[sq] == 'p') return false
+        }
+        if (isInCheck(white = !whiteToMove)) return false
+        return true
     }
 
     private fun squareBucket(c: Char): Int = when {
