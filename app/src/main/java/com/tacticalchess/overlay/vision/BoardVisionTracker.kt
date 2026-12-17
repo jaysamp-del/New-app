@@ -24,6 +24,7 @@ sealed class VisionResult {
     data object NoChange : VisionResult()
     data object UnstableOrOccluded : VisionResult()
     data class MovesDetected(val moves: List<ChessMove>, val confidence: Float) : VisionResult()
+    data class Desynced(val scannedBoard: CharArray) : VisionResult()
 }
 
 class BoardVisionTracker {
@@ -31,6 +32,8 @@ class BoardVisionTracker {
     private var calibratedBoardLuma: Float = 128f
     private var lightOccThreshold: Float = 11f
     private var darkOccThreshold: Float = 11f
+    private var lightChangeThreshold: Float = 3.8f
+    private var darkChangeThreshold: Float = 3.2f
 
     private var whiteOnLightLuma: Float = 215f
     private var blackOnLightLuma: Float = 95f
@@ -41,6 +44,7 @@ class BoardVisionTracker {
     private var lastCommittedFrame: BoardFrame? = null
     private var lastRawFrame: BoardFrame? = null
     private var stableCount: Int = 0
+    private var desyncStableCount: Int = 0
     var isCalibrated: Boolean = false
         private set
 
@@ -49,6 +53,7 @@ class BoardVisionTracker {
         lastCommittedFrame = null
         lastRawFrame = null
         stableCount = 0
+        desyncStableCount = 0
         isCalibrated = false
     }
 
@@ -197,22 +202,25 @@ class BoardVisionTracker {
             for (i in acc.indices) acc[i] /= c.toFloat()
         }
 
-        val eLightMean = if (eLightCnt > 0) eLightSum / eLightCnt else 5f
-        val eDarkMean = if (eDarkCnt > 0) eDarkSum / eDarkCnt else 5f
+        val eLightMean = if (eLightCnt > 0) eLightSum / eLightCnt else 4f
+        val eDarkMean = if (eDarkCnt > 0) eDarkSum / eDarkCnt else 4f
         val oLightMean = if (oLightCnt > 0) oLightSum / oLightCnt else 22f
-        val oDarkMean = if (oDarkCnt > 0) oDarkSum / oDarkCnt else 22f
+        val oDarkMean = if (oDarkCnt > 0) oDarkSum / oDarkCnt else 20f
 
-        lightOccThreshold = if (eLightCnt > 0 && oLightCnt > 0 && oLightMin > eLightMax + 2f) {
+        lightOccThreshold = if (eLightCnt > 0 && oLightCnt > 0 && oLightMin > eLightMax + 1.5f) {
             eLightMax + (oLightMin - eLightMax) * 0.35f
         } else {
-            eLightMean + (oLightMean - eLightMean) * 0.32f
+            eLightMean + (oLightMean - eLightMean) * 0.30f
         }
 
-        darkOccThreshold = if (eDarkCnt > 0 && oDarkCnt > 0 && oDarkMin > eDarkMax + 2f) {
+        darkOccThreshold = if (eDarkCnt > 0 && oDarkCnt > 0 && oDarkMin > eDarkMax + 1.5f) {
             eDarkMax + (oDarkMin - eDarkMax) * 0.35f
         } else {
-            eDarkMean + (oDarkMean - eDarkMean) * 0.32f
+            eDarkMean + (oDarkMean - eDarkMean) * 0.30f
         }
+
+        lightChangeThreshold = ((lightOccThreshold - eLightMean) * 0.45f).coerceIn(2.4f, 5.2f)
+        darkChangeThreshold = ((darkOccThreshold - eDarkMean) * 0.45f).coerceIn(2.4f, 5.2f)
 
         whiteOnLightLuma = if (wLightCnt > 0) wLightSum / wLightCnt else 215f
         blackOnLightLuma = if (bLightCnt > 0) bLightSum / bLightCnt else 95f
@@ -223,16 +231,17 @@ class BoardVisionTracker {
         lastCommittedFrame = frame
         lastRawFrame = frame
         stableCount = 0
+        desyncStableCount = 0
         isCalibrated = true
     }
 
     /**
-     * Manual refresh / hard resync:
      * Re-reads all 64 squares using calibrated occupancy, per-square-color piece brightness,
-     * and piece edge templates. Enforces exactly one White King and one Black King
-     * so Stockfish never crashes on an illegal position.
+     * and piece edge templates. Preserves untouched stationary pieces and enforces exactly
+     * one White King and one Black King so Stockfish never crashes.
      */
     fun rescanBoardFromFrame(currentBoard: ChessBoard, frame: BoardFrame): CharArray {
+        val prevCommitted = lastCommittedFrame
         val rebuilt = CharArray(64) { '.' }
 
         for (sq in 0..63) {
@@ -243,11 +252,22 @@ class BoardVisionTracker {
             }
 
             val isWhitePiece = looksLikeWhitePiece(sq, feat)
+            val prevPiece = currentBoard.board[sq]
+
+            // Keep stationary same-color pieces unchanged when edges did not shift
+            if (prevPiece != '.' && prevPiece.isUpperCase() == isWhitePiece && prevCommitted != null) {
+                val edgeShift = interiorEdgeDiff(prevCommitted.squares[sq].edgeGrid, feat.edgeGrid)
+                if (edgeShift <= changeThreshold(sq)) {
+                    rebuilt[sq] = prevPiece
+                    continue
+                }
+            }
+
             val candidates = pieceTemplates.entries.filter { (piece, _) ->
                 if (isWhitePiece) piece.isUpperCase() else piece.isLowerCase()
             }
 
-            var bestPiece = currentBoard.board[sq].takeIf {
+            var bestPiece = prevPiece.takeIf {
                 it != '.' && (it.isUpperCase() == isWhitePiece)
             } ?: if (isWhitePiece) 'P' else 'p'
 
@@ -268,6 +288,7 @@ class BoardVisionTracker {
         lastCommittedFrame = frame
         lastRawFrame = frame
         stableCount = 0
+        desyncStableCount = 0
         return rebuilt
     }
 
@@ -283,6 +304,7 @@ class BoardVisionTracker {
             val motion = meanEdgeDiff(prevRaw, frame)
             if (motion > MOTION_THRESHOLD) {
                 stableCount = 0
+                desyncStableCount = 0
                 return VisionResult.UnstableOrOccluded
             }
             stableCount++
@@ -295,53 +317,94 @@ class BoardVisionTracker {
         }
 
         val sqDiff = FloatArray(64) { sq ->
-            arrayDiff(committed.squares[sq].edgeGrid, frame.squares[sq].edgeGrid)
+            interiorEdgeDiff(committed.squares[sq].edgeGrid, frame.squares[sq].edgeGrid)
         }
         val lumaShift = FloatArray(64) { sq ->
             abs(committed.squares[sq].centerLuma - frame.squares[sq].centerLuma)
         }
 
-        // Pure edge diff for changed-square detection so fading yellow highlights do not trigger fake moves
-        val changed = (0..63).filter { sqDiff[it] > SQUARE_CHANGE_THRESHOLD }
-        if (changed.isEmpty()) return VisionResult.NoChange
-        if (changed.size > 16) return VisionResult.UnstableOrOccluded
+        val changed = (0..63).filter { sq -> sqDiff[sq] > changeThreshold(sq) }
+        if (changed.size > 18) {
+            desyncStableCount = 0
+            return VisionResult.UnstableOrOccluded
+        }
 
-        val legal1 = currentBoard.generateLegalMoves()
-        var bestMove: ChessMove? = null
-        var bestScore = Float.NEGATIVE_INFINITY
-        var secondMove: ChessMove? = null
-        var secondScore = Float.NEGATIVE_INFINITY
+        if (changed.isNotEmpty()) {
+            val legal1 = currentBoard.generateLegalMoves()
+            var bestMove: ChessMove? = null
+            var bestScore = Float.NEGATIVE_INFINITY
+            var secondMove: ChessMove? = null
+            var secondScore = Float.NEGATIVE_INFINITY
 
-        for (m in legal1) {
-            val score = scoreSingleMove(currentBoard, m, committed, frame, sqDiff, lumaShift, changed)
-            if (score > bestScore) {
-                secondScore = bestScore
-                secondMove = bestMove
-                bestScore = score
-                bestMove = m
-            } else if (score > secondScore) {
-                secondScore = score
-                secondMove = m
+            for (m in legal1) {
+                val score = scoreSingleMove(currentBoard, m, committed, frame, sqDiff, lumaShift, changed)
+                if (score > bestScore) {
+                    secondScore = bestScore
+                    secondMove = bestMove
+                    bestScore = score
+                    bestMove = m
+                } else if (score > secondScore) {
+                    secondScore = score
+                    secondMove = m
+                }
             }
-        }
 
-        val isPromotionTie = bestMove != null && secondMove != null &&
-            bestMove.from == secondMove.from && bestMove.to == secondMove.to
-        val marginOk = isPromotionTie || (bestScore - secondScore) >= 0.35f
+            val isPromotionTie = bestMove != null && secondMove != null &&
+                bestMove.from == secondMove.from && bestMove.to == secondMove.to
+            val marginOk = isPromotionTie || (bestScore - secondScore) >= 0.35f
 
-        if (bestMove != null && bestScore >= MIN_SINGLE_MOVE_SCORE && marginOk) {
-            lastCommittedFrame = frame
-            stableCount = 0
-            return VisionResult.MovesDetected(listOf(bestMove), bestScore)
-        }
-
-        if (changed.size in 2..12) {
-            val twoPly = searchBestTwoPly(currentBoard, legal1, frame, sqDiff, lumaShift, changed)
-            if (twoPly != null) {
+            if (bestMove != null && bestScore >= MIN_SINGLE_MOVE_SCORE && marginOk) {
                 lastCommittedFrame = frame
                 stableCount = 0
-                return VisionResult.MovesDetected(twoPly.first, twoPly.second)
+                desyncStableCount = 0
+                return VisionResult.MovesDetected(listOf(bestMove), bestScore)
             }
+
+            if (changed.size in 2..12) {
+                val twoPly = searchBestTwoPly(currentBoard, legal1, frame, sqDiff, lumaShift, changed)
+                if (twoPly != null) {
+                    lastCommittedFrame = frame
+                    stableCount = 0
+                    desyncStableCount = 0
+                    return VisionResult.MovesDetected(twoPly.first, twoPly.second)
+                }
+            }
+        }
+
+        // Auto-recovery gate: if the live board physically disagrees with currentBoard
+        // on 2..14 squares for 5 consecutive stable frames (~2.2s), trigger recovery.
+        var mismatches = 0
+        var emptiedMismatches = 0
+        for (sq in 0..63) {
+            val expectedPiece = currentBoard.board[sq]
+            val expectedBucket = when {
+                expectedPiece == '.' -> 0
+                expectedPiece.isUpperCase() -> 1
+                else -> 2
+            }
+            val actualOcc = isSquareOccupied(sq, frame.squares[sq])
+            val actualBucket = when {
+                !actualOcc -> 0
+                looksLikeWhitePiece(sq, frame.squares[sq]) -> 1
+                else -> 2
+            }
+            if (expectedBucket != actualBucket) {
+                mismatches++
+                if (expectedBucket != 0 && actualBucket == 0) {
+                    emptiedMismatches++
+                }
+            }
+        }
+
+        if (mismatches in 2..14 && emptiedMismatches >= 1) {
+            desyncStableCount++
+            if (desyncStableCount >= DESYNC_RECOVERY_FRAMES) {
+                desyncStableCount = 0
+                val scanned = rescanBoardFromFrame(currentBoard, frame)
+                return VisionResult.Desynced(scanned)
+            }
+        } else {
+            desyncStableCount = 0
         }
 
         return VisionResult.NoChange
@@ -360,7 +423,9 @@ class BoardVisionTracker {
         if (isSquareOccupied(move.from, curr.squares[move.from])) return Float.NEGATIVE_INFINITY
         if (!isSquareOccupied(move.to, curr.squares[move.to])) return Float.NEGATIVE_INFINITY
 
-        if (sqDiff[move.from] <= SQUARE_CHANGE_THRESHOLD) return Float.NEGATIVE_INFINITY
+        val fromEdgeChanged = sqDiff[move.from] > changeThreshold(move.from)
+        val fromLumaChanged = lumaShift[move.from] > captureLumaThreshold(move.from)
+        if (!fromEdgeChanged && !fromLumaChanged) return Float.NEGATIVE_INFINITY
 
         val movedPiece = move.promotion ?: board.board[move.from]
         val moverIsWhite = movedPiece.isUpperCase()
@@ -368,14 +433,13 @@ class BoardVisionTracker {
         val prevDestLooksWhite = looksLikeWhitePiece(move.to, committed.squares[move.to])
 
         val isCapture = board.board[move.to] != '.' || move.isEnPassant
-        val toEdgeChanged = sqDiff[move.to] > SQUARE_CHANGE_THRESHOLD
+        val toEdgeChanged = sqDiff[move.to] > changeThreshold(move.to)
         val toColorShifted = lumaShift[move.to] > captureLumaThreshold(move.to)
         val toColorFlipped = destLooksWhite == moverIsWhite && prevDestLooksWhite != moverIsWhite
 
+        // Quiet moves require edge change on destination.
+        // Captures never hard-reject on low edge diff because Queen-takes-Queen has near-identical outlines.
         if (!isCapture && !toEdgeChanged) return Float.NEGATIVE_INFINITY
-        if (isCapture && !toEdgeChanged && !toColorShifted && !toColorFlipped) {
-            return Float.NEGATIVE_INFINITY
-        }
 
         val expected = HashSet<Int>(4)
         expected.add(move.from)
@@ -384,8 +448,15 @@ class BoardVisionTracker {
 
         var score = 0f
         score += 3.0f + (sqDiff[move.from] * 0.06f).coerceAtMost(1.5f)
-        score += 3.0f + (max(sqDiff[move.to], lumaShift[move.to] * 0.25f) * 0.06f).coerceAtMost(1.5f)
-        score += if (destLooksWhite == moverIsWhite) 1.6f else -1.6f
+        score += if (isCapture) {
+            val toSignal = max(sqDiff[move.to], lumaShift[move.to] * 0.25f)
+            val bonus = if (toEdgeChanged || toColorShifted || toColorFlipped) 2.8f else 1.2f
+            bonus + (toSignal * 0.06f).coerceAtMost(1.5f)
+        } else {
+            3.0f + (sqDiff[move.to] * 0.06f).coerceAtMost(1.5f)
+        }
+
+        score += if (destLooksWhite == moverIsWhite) 2.2f else -2.2f
 
         val tmpl = pieceTemplates[movedPiece]
         if (tmpl != null) {
@@ -399,7 +470,7 @@ class BoardVisionTracker {
         if (move.isEnPassant) {
             val capSq = if (board.whiteToMove) move.to + 8 else move.to - 8
             if (isSquareOccupied(capSq, curr.squares[capSq])) return Float.NEGATIVE_INFINITY
-            score += if (sqDiff[capSq] > SQUARE_CHANGE_THRESHOLD) 2.2f else -2.2f
+            score += if (sqDiff[capSq] > changeThreshold(capSq)) 2.2f else -2.2f
         }
 
         if (move.isCastleKing || move.isCastleQueen) {
@@ -407,11 +478,10 @@ class BoardVisionTracker {
             val rookTo = castleRookTo(board.whiteToMove, move.isCastleKing)
             if (isSquareOccupied(rookFrom, curr.squares[rookFrom])) return Float.NEGATIVE_INFINITY
             if (!isSquareOccupied(rookTo, curr.squares[rookTo])) return Float.NEGATIVE_INFINITY
-            score += if (sqDiff[rookFrom] > SQUARE_CHANGE_THRESHOLD) 2.0f else -2.0f
-            score += if (sqDiff[rookTo] > SQUARE_CHANGE_THRESHOLD) 2.0f else -2.0f
+            score += if (sqDiff[rookFrom] > changeThreshold(rookFrom)) 2.0f else -2.0f
+            score += if (sqDiff[rookTo] > changeThreshold(rookTo)) 2.0f else -2.0f
         }
 
-        // Distinguish fading highlights (occupancy unchanged) from real extra piece movements
         for (sq in changed) {
             if (sq !in expected) {
                 val expectedOcc = board.board[sq] != '.'
@@ -435,7 +505,7 @@ class BoardVisionTracker {
 
         var bestPair: List<ChessMove>? = null
         var bestScore = Float.NEGATIVE_INFINITY
-        var bestThreshold = 5.8f
+        var bestThreshold = 5.6f
         var secondScore = Float.NEGATIVE_INFINITY
 
         for (m1 in cand1) {
@@ -465,16 +535,15 @@ class BoardVisionTracker {
                     }
 
                     if (beforeOcc != afterOcc) {
-                        if (sqDiff[sq] <= SQUARE_CHANGE_THRESHOLD) {
+                        if (sqDiff[sq] <= changeThreshold(sq) && lumaShift[sq] <= captureLumaThreshold(sq)) {
                             valid = false
                             break
                         }
                         score += 2.4f
                     } else if (afterOcc) {
-                        // Same-square recapture (piece replaced on same square)
                         val looksWhite = looksLikeWhitePiece(sq, curr.squares[sq])
-                        score += if (looksWhite == afterPiece.isUpperCase()) 1.6f else -1.6f
-                        if (sqDiff[sq] > SQUARE_CHANGE_THRESHOLD * 0.6f || lumaShift[sq] > captureLumaThreshold(sq)) {
+                        score += if (looksWhite == afterPiece.isUpperCase()) 1.8f else -1.8f
+                        if (sqDiff[sq] > changeThreshold(sq) * 0.6f || lumaShift[sq] > captureLumaThreshold(sq)) {
                             score += 0.8f
                         }
                     }
@@ -498,7 +567,7 @@ class BoardVisionTracker {
                     secondScore = bestScore
                     bestScore = score
                     bestPair = listOf(m1, m2)
-                    bestThreshold = if (touched.size <= 3) 4.4f else 5.8f
+                    bestThreshold = if (touched.size <= 3) 4.4f else 5.6f
                 } else if (score > secondScore) {
                     secondScore = score
                 }
@@ -579,6 +648,9 @@ class BoardVisionTracker {
         return feat.edgeEnergy >= threshold
     }
 
+    private fun changeThreshold(sq: Int): Float =
+        if (isLightSquare(sq)) lightChangeThreshold else darkChangeThreshold
+
     private fun looksLikeWhitePiece(sq: Int, feat: SquareFeature): Boolean {
         val midpoint = if (isLightSquare(sq)) {
             (whiteOnLightLuma + blackOnLightLuma) * 0.5f
@@ -599,14 +671,21 @@ class BoardVisionTracker {
 
     private fun meanEdgeDiff(a: BoardFrame, b: BoardFrame): Float {
         var total = 0f
-        for (sq in 0..63) total += arrayDiff(a.squares[sq].edgeGrid, b.squares[sq].edgeGrid)
+        for (sq in 0..63) total += interiorEdgeDiff(a.squares[sq].edgeGrid, b.squares[sq].edgeGrid)
         return total / 64f
     }
 
-    private fun arrayDiff(a: FloatArray, b: FloatArray): Float {
+    private fun interiorEdgeDiff(a: FloatArray, b: FloatArray): Float {
         var sum = 0f
-        for (i in a.indices) sum += abs(a[i] - b[i])
-        return sum / a.size
+        for (gy in 1 until GRID - 1) {
+            val row = gy * GRID
+            for (gx in 1 until GRID - 1) {
+                val i = row + gx
+                sum += abs(a[i] - b[i])
+            }
+        }
+        val interiorCount = (GRID - 2) * (GRID - 2)
+        return sum / interiorCount
     }
 
     private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
@@ -624,8 +703,8 @@ class BoardVisionTracker {
 
     companion object {
         private const val GRID = 12
-        private const val MOTION_THRESHOLD = 4.0f
-        private const val SQUARE_CHANGE_THRESHOLD = 5.5f
+        private const val MOTION_THRESHOLD = 5.2f
         private const val MIN_SINGLE_MOVE_SCORE = 4.2f
+        private const val DESYNC_RECOVERY_FRAMES = 5
     }
 }
