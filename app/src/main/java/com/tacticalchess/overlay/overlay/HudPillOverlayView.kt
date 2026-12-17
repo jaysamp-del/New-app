@@ -20,6 +20,9 @@ class HudPillOverlayView(
     private val onDragDelta: (dx: Int, dy: Int) -> Unit,
     private val onCalibrateClick: () -> Unit,
     private val onNewGameClick: () -> Unit,
+    private val onResyncClick: () -> Unit,
+    private val onFlipTurnClick: () -> Unit,
+    private val onToggleSideClick: () -> Unit,
     private val onCycleArrowsClick: () -> Unit,
     private val onUndoClick: () -> Unit,
     private val onSaveAndStopClick: () -> Unit
@@ -29,6 +32,9 @@ class HudPillOverlayView(
     private val evalBadge: TextView
     private val lastMoveFeedback: TextView
     private val candidatesContainer: LinearLayout
+    private val refreshBtn: TextView
+    private val turnBtn: TextView
+    private val sideBtn: TextView
     private val arrowBtn: TextView
     private var collapsed = false
 
@@ -50,10 +56,11 @@ class HudPillOverlayView(
         val topRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
 
         headerStatus = TextView(context).apply {
-            text = "TACTICAL HUD | Ready"
+            text = "HUD v3 | Ready"
             setTextColor(Color.rgb(226, 232, 240))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
@@ -107,53 +114,79 @@ class HudPillOverlayView(
             setTextColor(Color.rgb(148, 163, 184))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setPadding(0, dp(3), 0, dp(4))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
         addView(lastMoveFeedback)
 
         candidatesContainer = LinearLayout(context).apply {
             orientation = VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
         addView(candidatesContainer)
 
-        val controls = LinearLayout(context).apply {
+        val controlsRow1 = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, 0)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
-        arrowBtn = makeChip("Arr:3") { onCycleArrowsClick() }
-        controls.addView(makeChip("Grid") { onCalibrateClick() })
-        controls.addView(makeChip("New") { onNewGameClick() })
-        controls.addView(arrowBtn)
-        controls.addView(makeChip("Undo") { onUndoClick() })
-        controls.addView(makeChip("Save/X", bg = Color.rgb(153, 27, 27)) { onSaveAndStopClick() })
-        addView(controls)
+        refreshBtn = makeChip("Refresh", bg = Color.rgb(13, 148, 136), weight = 1f) { onResyncClick() }
+        turnBtn = makeChip("Turn:W", bg = Color.rgb(30, 41, 59), weight = 1f) { onFlipTurnClick() }
+        sideBtn = makeChip("You:W", bg = Color.rgb(30, 41, 59), weight = 1f) { onToggleSideClick() }
+        val undoBtn = makeChip("Undo", bg = Color.rgb(30, 41, 59), weight = 1f) { onUndoClick() }
+        controlsRow1.addView(refreshBtn)
+        controlsRow1.addView(turnBtn)
+        controlsRow1.addView(sideBtn)
+        controlsRow1.addView(undoBtn)
+        addView(controlsRow1)
+
+        val controlsRow2 = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        }
+        arrowBtn = makeChip("Arr:3", bg = Color.rgb(30, 41, 59), weight = 1f) { onCycleArrowsClick() }
+        controlsRow2.addView(makeChip("Grid", bg = Color.rgb(30, 41, 59), weight = 1f) { onCalibrateClick() })
+        controlsRow2.addView(makeChip("New", bg = Color.rgb(30, 41, 59), weight = 1f) { onNewGameClick() })
+        controlsRow2.addView(arrowBtn)
+        controlsRow2.addView(makeChip("Save/X", bg = Color.rgb(153, 27, 27), weight = 1f) { onSaveAndStopClick() })
+        addView(controlsRow2)
     }
 
     fun render(
         statusText: String,
         feedbackText: String,
         snapshot: AnalysisSnapshot?,
-        arrowMode: Int
+        arrowMode: Int,
+        playerIsWhite: Boolean,
+        whiteToMove: Boolean
     ) {
         post {
             headerStatus.text = statusText
             lastMoveFeedback.text = feedbackText
+            sideBtn.text = if (playerIsWhite) "You:W" else "You:B"
+            turnBtn.text = if (whiteToMove) "Turn:W" else "Turn:B"
+            (turnBtn.background as? GradientDrawable)?.setColor(
+                if (whiteToMove == playerIsWhite) Color.rgb(37, 99, 235) else Color.rgb(30, 41, 59)
+            )
             arrowBtn.text = when (arrowMode) {
                 0 -> "Arr:Off"
                 1 -> "Arr:1"
                 else -> "Arr:3"
             }
 
+            candidatesContainer.removeAllViews()
             if (snapshot != null) {
                 evalBadge.text = EvalMath.formatScore(snapshot.whiteEvalCp, snapshot.whiteMateIn)
+                val playerCp = if (playerIsWhite) snapshot.whiteEvalCp else -snapshot.whiteEvalCp
                 val color = when {
-                    snapshot.whiteEvalCp >= 60 -> Color.rgb(52, 211, 153)
-                    snapshot.whiteEvalCp <= -60 -> Color.rgb(248, 113, 113)
+                    playerCp >= 60 -> Color.rgb(52, 211, 153)
+                    playerCp <= -60 -> Color.rgb(248, 113, 113)
                     else -> Color.rgb(226, 232, 240)
                 }
                 evalBadge.setTextColor(color)
 
-                candidatesContainer.removeAllViews()
                 for (c in snapshot.candidates.take(4)) {
                     val row = LinearLayout(context).apply {
                         orientation = HORIZONTAL
@@ -209,15 +242,30 @@ class HudPillOverlayView(
         }
     }
 
-    private fun makeChip(label: String, bg: Int = Color.rgb(30, 41, 59), onClick: () -> Unit): TextView {
+    private fun makeChip(
+        label: String,
+        bg: Int = Color.rgb(30, 41, 59),
+        weight: Float = 0f,
+        onClick: () -> Unit
+    ): TextView {
         return TextView(context).apply {
             text = label
+            maxLines = 1
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
-            lp.marginStart = dp(4)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            val lp = if (weight > 0f) {
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, weight).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                }
+            } else {
+                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(4)
+                }
+            }
             layoutParams = lp
             background = GradientDrawable().apply {
                 setColor(bg)
