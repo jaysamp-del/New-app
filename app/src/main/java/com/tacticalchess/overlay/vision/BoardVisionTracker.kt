@@ -25,8 +25,8 @@ sealed class VisionResult {
 
 class BoardVisionTracker {
 
-    private var emptyEdgeBaseline: Float = 6f
-    private var occupiedEdgeBaseline: Float = 26f
+    private var emptyEdgeBaseline: Float = 5f
+    private var occupiedEdgeBaseline: Float = 24f
     private var pieceTemplates: MutableMap<Char, FloatArray> = HashMap()
     private var lastCommittedFrame: BoardFrame? = null
     private var lastRawFrame: BoardFrame? = null
@@ -68,10 +68,11 @@ class BoardVisionTracker {
                     (7 - screenRow) * 8 + (7 - screenCol)
                 }
 
-                val x0 = bx + screenCol * sqW + sqW * 0.15f
-                val y0 = by + screenRow * sqH + sqH * 0.15f
-                val stepX = (sqW * 0.70f) / GRID
-                val stepY = (sqH * 0.70f) / GRID
+                // Sample strictly the inner 60% (0.20..0.80) so outer-rim overlays never interfere
+                val x0 = bx + screenCol * sqW + sqW * 0.20f
+                val y0 = by + screenRow * sqH + sqH * 0.20f
+                val stepX = (sqW * 0.60f) / GRID
+                val stepY = (sqH * 0.60f) / GRID
 
                 var centerSum = 0f
                 var centerCnt = 0
@@ -141,8 +142,8 @@ class BoardVisionTracker {
             val c = counts[p] ?: 1
             for (i in acc.indices) acc[i] /= c.toFloat()
         }
-        emptyEdgeBaseline = if (emptyCnt > 0) emptySum / emptyCnt else 6f
-        occupiedEdgeBaseline = if (occCnt > 0) occSum / occCnt else 26f
+        emptyEdgeBaseline = if (emptyCnt > 0) emptySum / emptyCnt else 5f
+        occupiedEdgeBaseline = if (occCnt > 0) occSum / occCnt else 24f
         lastCommittedFrame = frame
         lastRawFrame = frame
         stableCount = 0
@@ -177,9 +178,9 @@ class BoardVisionTracker {
         }
         val changed = (0..63).filter { sqDiff[it] > SQUARE_CHANGE_THRESHOLD }
         if (changed.isEmpty()) return VisionResult.NoChange
-        if (changed.size > 14) return VisionResult.UnstableOrOccluded
+        if (changed.size > 20) return VisionResult.UnstableOrOccluded
 
-        val occThreshold = emptyEdgeBaseline + (occupiedEdgeBaseline - emptyEdgeBaseline) * 0.42f
+        val occThreshold = emptyEdgeBaseline + (occupiedEdgeBaseline - emptyEdgeBaseline) * 0.38f
 
         val legal1 = currentBoard.generateLegalMoves()
         var bestMove: ChessMove? = null
@@ -197,13 +198,13 @@ class BoardVisionTracker {
             }
         }
 
-        if (bestMove != null && bestScore >= MIN_SINGLE_MOVE_SCORE && (bestScore - secondScore) >= 0.75f) {
+        if (bestMove != null && bestScore >= MIN_SINGLE_MOVE_SCORE && (bestScore - secondScore) >= 0.45f) {
             lastCommittedFrame = frame
             stableCount = 0
             return VisionResult.MovesDetected(listOf(bestMove), bestScore)
         }
 
-        if (changed.size in 3..6) {
+        if (changed.size in 3..8) {
             val twoPly = searchBestTwoPly(currentBoard, legal1, frame, changed, occThreshold)
             if (twoPly != null) {
                 lastCommittedFrame = frame
@@ -229,17 +230,17 @@ class BoardVisionTracker {
 
         var score = 0f
 
-        if (sqDiff[move.from] > SQUARE_CHANGE_THRESHOLD) score += 2.2f else score -= 2.5f
-        if (curr.squares[move.from].edgeEnergy < occThreshold) score += 2.5f else score -= 2.0f
+        if (sqDiff[move.from] > SQUARE_CHANGE_THRESHOLD) score += 2.4f else score -= 2.0f
+        if (curr.squares[move.from].edgeEnergy < occThreshold) score += 2.6f else score -= 2.2f
 
-        if (sqDiff[move.to] > SQUARE_CHANGE_THRESHOLD) score += 2.2f else score -= 2.5f
-        if (curr.squares[move.to].edgeEnergy >= occThreshold) score += 2.5f else score -= 2.5f
+        if (sqDiff[move.to] > SQUARE_CHANGE_THRESHOLD) score += 2.4f else score -= 2.0f
+        if (curr.squares[move.to].edgeEnergy >= occThreshold) score += 2.6f else score -= 2.5f
 
         val movedPiece = move.promotion ?: board.board[move.from]
         val tmpl = pieceTemplates[movedPiece]
         if (tmpl != null) {
             val sim = cosineSimilarity(curr.squares[move.to].edgeGrid, tmpl)
-            score += sim * 3.5f
+            score += sim * 3.0f
         }
 
         if (move.isEnPassant) {
@@ -268,7 +269,7 @@ class BoardVisionTracker {
 
         for (sq in changed) {
             if (sq !in expected) {
-                score -= 1.6f
+                score -= 0.9f
             }
         }
         return score
@@ -296,16 +297,16 @@ class BoardVisionTracker {
                 for (sq in touched) {
                     val expectedOcc = b2.board[sq] != '.'
                     val actualOcc = curr.squares[sq].edgeEnergy >= occThreshold
-                    score += if (expectedOcc == actualOcc) 2.2f else -3.0f
+                    score += if (expectedOcc == actualOcc) 2.4f else -2.8f
                     if (expectedOcc) {
                         val tmpl = pieceTemplates[b2.board[sq]]
                         if (tmpl != null) {
-                            score += cosineSimilarity(curr.squares[sq].edgeGrid, tmpl) * 2.0f
+                            score += cosineSimilarity(curr.squares[sq].edgeGrid, tmpl) * 1.8f
                         }
                     }
                 }
                 for (sq in changed) {
-                    if (sq !in touched) score -= 2.0f
+                    if (sq !in touched) score -= 1.0f
                 }
                 if (score > bestScore) {
                     bestScore = score
@@ -313,7 +314,7 @@ class BoardVisionTracker {
                 }
             }
         }
-        return if (bestPair != null && bestScore >= 9.5f) bestPair to bestScore else null
+        return if (bestPair != null && bestScore >= 7.5f) bestPair to bestScore else null
     }
 
     private fun meanFrameDiff(a: BoardFrame, b: BoardFrame): Float {
@@ -343,8 +344,8 @@ class BoardVisionTracker {
 
     companion object {
         private const val GRID = 12
-        private const val MOTION_THRESHOLD = 3.2f
-        private const val SQUARE_CHANGE_THRESHOLD = 6.5f
-        private const val MIN_SINGLE_MOVE_SCORE = 5.2f
+        private const val MOTION_THRESHOLD = 4.0f
+        private const val SQUARE_CHANGE_THRESHOLD = 4.2f
+        private const val MIN_SINGLE_MOVE_SCORE = 3.5f
     }
 }
