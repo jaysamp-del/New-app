@@ -11,7 +11,7 @@ import kotlin.math.sqrt
 data class SquareFeature(
     val edgeGrid: FloatArray,
     val edgeEnergy: Float,
-    val centerLuma: Float
+    val coreLuma: Float
 )
 
 data class BoardFrame(
@@ -35,10 +35,10 @@ class BoardVisionTracker {
     private var lightChangeThreshold: Float = 3.8f
     private var darkChangeThreshold: Float = 3.2f
 
-    private var whiteOnLightLuma: Float = 215f
-    private var blackOnLightLuma: Float = 95f
-    private var whiteOnDarkLuma: Float = 180f
-    private var blackOnDarkLuma: Float = 55f
+    private var whiteOnLightCore: Float = 185f
+    private var blackOnLightCore: Float = 60f
+    private var whiteOnDarkCore: Float = 145f
+    private var blackOnDarkCore: Float = 50f
 
     private var pieceTemplates: MutableMap<Char, FloatArray> = HashMap()
     private var lastCommittedFrame: BoardFrame? = null
@@ -73,7 +73,6 @@ class BoardVisionTracker {
         val sqW = bw / 8f
         val sqH = bh / 8f
         val rawLumas = Array(64) { FloatArray(GRID * GRID) }
-        val centerLumas = FloatArray(64)
         var totalBoardLuma = 0f
 
         for (screenRow in 0..7) {
@@ -84,15 +83,14 @@ class BoardVisionTracker {
                     (7 - screenRow) * 8 + (7 - screenCol)
                 }
 
-                // Sample strictly the inner 60% so outer-rim overlays never interfere
-                val x0 = bx + screenCol * sqW + sqW * 0.20f
-                val y0 = by + screenRow * sqH + sqH * 0.20f
-                val stepX = (sqW * 0.60f) / GRID
-                val stepY = (sqH * 0.60f) / GRID
+                // Sample strictly the inner 52% so outer rims and tags never interfere
+                val x0 = bx + screenCol * sqW + sqW * 0.24f
+                val y0 = by + screenRow * sqH + sqH * 0.24f
+                val stepX = (sqW * 0.52f) / GRID
+                val stepY = (sqH * 0.52f) / GRID
 
                 val luma = rawLumas[sqIndex]
-                var centerSum = 0f
-                var centerCnt = 0
+                var sqSum = 0f
                 for (gy in 0 until GRID) {
                     val py = (y0 + (gy + 0.5f) * stepY).toInt().coerceIn(0, imgH - 1)
                     val rowOff = py * rowStride
@@ -104,15 +102,10 @@ class BoardVisionTracker {
                         val b = buffer.get(idx + 2).toInt() and 0xFF
                         val yVal = 0.299f * r + 0.587f * g + 0.114f * b
                         luma[gy * GRID + gx] = yVal
-                        if (gx in 3..8 && gy in 3..8) {
-                            centerSum += yVal
-                            centerCnt++
-                        }
+                        sqSum += yVal
                     }
                 }
-                val cLuma = if (centerCnt > 0) centerSum / centerCnt else 128f
-                centerLumas[sqIndex] = cLuma
-                totalBoardLuma += cLuma
+                totalBoardLuma += sqSum / (GRID * GRID)
             }
         }
 
@@ -128,6 +121,19 @@ class BoardVisionTracker {
             if (gain != 1.0f) {
                 for (i in luma.indices) luma[i] = (luma[i] * gain).coerceIn(0f, 255f)
             }
+
+            // 30th-percentile core luma stays dark for Black pieces even on yellow highlights
+            val coreSamples = FloatArray(36)
+            var cIdx = 0
+            for (gy in 3..8) {
+                val row = gy * GRID
+                for (gx in 3..8) {
+                    coreSamples[cIdx++] = luma[row + gx]
+                }
+            }
+            coreSamples.sort()
+            val coreP30 = coreSamples[10]
+
             val edge = FloatArray(GRID * GRID)
             var edgeSum = 0f
             for (gy in 1 until GRID - 1) {
@@ -143,7 +149,7 @@ class BoardVisionTracker {
             SquareFeature(
                 edgeGrid = edge,
                 edgeEnergy = edgeSum / interiorCount,
-                centerLuma = (centerLumas[sq] * gain).coerceIn(0f, 255f)
+                coreLuma = coreP30
             )
         }
         return BoardFrame(features, meanBoardLuma)
@@ -182,14 +188,14 @@ class BoardVisionTracker {
                     oLightSum += feat.edgeEnergy
                     oLightMin = min(oLightMin, feat.edgeEnergy)
                     oLightCnt++
-                    if (p.isUpperCase()) { wLightSum += feat.centerLuma; wLightCnt++ }
-                    else { bLightSum += feat.centerLuma; bLightCnt++ }
+                    if (p.isUpperCase()) { wLightSum += feat.coreLuma; wLightCnt++ }
+                    else { bLightSum += feat.coreLuma; bLightCnt++ }
                 } else {
                     oDarkSum += feat.edgeEnergy
                     oDarkMin = min(oDarkMin, feat.edgeEnergy)
                     oDarkCnt++
-                    if (p.isUpperCase()) { wDarkSum += feat.centerLuma; wDarkCnt++ }
-                    else { bDarkSum += feat.centerLuma; bDarkCnt++ }
+                    if (p.isUpperCase()) { wDarkSum += feat.coreLuma; wDarkCnt++ }
+                    else { bDarkSum += feat.coreLuma; bDarkCnt++ }
                 }
 
                 val acc = pieceTemplates.getOrPut(p) { FloatArray(GRID * GRID) }
@@ -219,13 +225,13 @@ class BoardVisionTracker {
             eDarkMean + (oDarkMean - eDarkMean) * 0.30f
         }
 
-        lightChangeThreshold = ((lightOccThreshold - eLightMean) * 0.45f).coerceIn(2.4f, 5.2f)
-        darkChangeThreshold = ((darkOccThreshold - eDarkMean) * 0.45f).coerceIn(2.4f, 5.2f)
+        lightChangeThreshold = ((lightOccThreshold - eLightMean) * 0.42f).coerceIn(2.2f, 5.0f)
+        darkChangeThreshold = ((darkOccThreshold - eDarkMean) * 0.42f).coerceIn(2.2f, 5.0f)
 
-        whiteOnLightLuma = if (wLightCnt > 0) wLightSum / wLightCnt else 215f
-        blackOnLightLuma = if (bLightCnt > 0) bLightSum / bLightCnt else 95f
-        whiteOnDarkLuma = if (wDarkCnt > 0) wDarkSum / wDarkCnt else 180f
-        blackOnDarkLuma = if (bDarkCnt > 0) bDarkSum / bDarkCnt else 55f
+        whiteOnLightCore = if (wLightCnt > 0) wLightSum / wLightCnt else 185f
+        blackOnLightCore = if (bLightCnt > 0) bLightSum / bLightCnt else 60f
+        whiteOnDarkCore = if (wDarkCnt > 0) wDarkSum / wDarkCnt else 145f
+        blackOnDarkCore = if (bDarkCnt > 0) bDarkSum / bDarkCnt else 50f
 
         calibratedBoardLuma = frame.meanBoardLuma
         lastCommittedFrame = frame
@@ -235,11 +241,6 @@ class BoardVisionTracker {
         isCalibrated = true
     }
 
-    /**
-     * Re-reads all 64 squares using calibrated occupancy, per-square-color piece brightness,
-     * and piece edge templates. Preserves untouched stationary pieces and enforces exactly
-     * one White King and one Black King so Stockfish never crashes.
-     */
     fun rescanBoardFromFrame(currentBoard: ChessBoard, frame: BoardFrame): CharArray {
         val prevCommitted = lastCommittedFrame
         val rebuilt = CharArray(64) { '.' }
@@ -254,7 +255,6 @@ class BoardVisionTracker {
             val isWhitePiece = looksLikeWhitePiece(sq, feat)
             val prevPiece = currentBoard.board[sq]
 
-            // Keep stationary same-color pieces unchanged when edges did not shift
             if (prevPiece != '.' && prevPiece.isUpperCase() == isWhitePiece && prevCommitted != null) {
                 val edgeShift = interiorEdgeDiff(prevCommitted.squares[sq].edgeGrid, feat.edgeGrid)
                 if (edgeShift <= changeThreshold(sq)) {
@@ -301,14 +301,14 @@ class BoardVisionTracker {
         val prevRaw = lastRawFrame
         lastRawFrame = frame
         if (prevRaw != null) {
-            val motion = meanEdgeDiff(prevRaw, frame)
-            if (motion > MOTION_THRESHOLD) {
+            val maxSquareMotion = maxSquareEdgeDiff(prevRaw, frame)
+            if (maxSquareMotion > SQUARE_MOTION_THRESHOLD) {
                 stableCount = 0
                 desyncStableCount = 0
                 return VisionResult.UnstableOrOccluded
             }
             stableCount++
-            if (stableCount < 2) return VisionResult.UnstableOrOccluded
+            if (stableCount < 1) return VisionResult.UnstableOrOccluded
         }
 
         val committed = lastCommittedFrame ?: run {
@@ -319,8 +319,8 @@ class BoardVisionTracker {
         val sqDiff = FloatArray(64) { sq ->
             interiorEdgeDiff(committed.squares[sq].edgeGrid, frame.squares[sq].edgeGrid)
         }
-        val lumaShift = FloatArray(64) { sq ->
-            abs(committed.squares[sq].centerLuma - frame.squares[sq].centerLuma)
+        val coreShift = FloatArray(64) { sq ->
+            abs(committed.squares[sq].coreLuma - frame.squares[sq].coreLuma)
         }
 
         val changed = (0..63).filter { sq -> sqDiff[sq] > changeThreshold(sq) }
@@ -337,7 +337,7 @@ class BoardVisionTracker {
             var secondScore = Float.NEGATIVE_INFINITY
 
             for (m in legal1) {
-                val score = scoreSingleMove(currentBoard, m, committed, frame, sqDiff, lumaShift, changed)
+                val score = scoreSingleMove(currentBoard, m, committed, frame, sqDiff, coreShift, changed)
                 if (score > bestScore) {
                     secondScore = bestScore
                     secondMove = bestMove
@@ -361,7 +361,7 @@ class BoardVisionTracker {
             }
 
             if (changed.size in 2..12) {
-                val twoPly = searchBestTwoPly(currentBoard, legal1, frame, sqDiff, lumaShift, changed)
+                val twoPly = searchBestTwoPly(currentBoard, legal1, frame, sqDiff, coreShift, changed)
                 if (twoPly != null) {
                     lastCommittedFrame = frame
                     stableCount = 0
@@ -371,8 +371,6 @@ class BoardVisionTracker {
             }
         }
 
-        // Auto-recovery gate: if the live board physically disagrees with currentBoard
-        // on 2..14 squares for 5 consecutive stable frames (~2.2s), trigger recovery.
         var mismatches = 0
         var emptiedMismatches = 0
         for (sq in 0..63) {
@@ -416,16 +414,15 @@ class BoardVisionTracker {
         committed: BoardFrame,
         curr: BoardFrame,
         sqDiff: FloatArray,
-        lumaShift: FloatArray,
+        coreShift: FloatArray,
         changed: List<Int>
     ): Float {
-        // Hard occupancy gate: source must be empty and destination must be occupied
         if (isSquareOccupied(move.from, curr.squares[move.from])) return Float.NEGATIVE_INFINITY
         if (!isSquareOccupied(move.to, curr.squares[move.to])) return Float.NEGATIVE_INFINITY
 
         val fromEdgeChanged = sqDiff[move.from] > changeThreshold(move.from)
-        val fromLumaChanged = lumaShift[move.from] > captureLumaThreshold(move.from)
-        if (!fromEdgeChanged && !fromLumaChanged) return Float.NEGATIVE_INFINITY
+        val fromCoreChanged = coreShift[move.from] > captureCoreThreshold(move.from)
+        if (!fromEdgeChanged && !fromCoreChanged) return Float.NEGATIVE_INFINITY
 
         val movedPiece = move.promotion ?: board.board[move.from]
         val moverIsWhite = movedPiece.isUpperCase()
@@ -434,11 +431,9 @@ class BoardVisionTracker {
 
         val isCapture = board.board[move.to] != '.' || move.isEnPassant
         val toEdgeChanged = sqDiff[move.to] > changeThreshold(move.to)
-        val toColorShifted = lumaShift[move.to] > captureLumaThreshold(move.to)
+        val toColorShifted = coreShift[move.to] > captureCoreThreshold(move.to)
         val toColorFlipped = destLooksWhite == moverIsWhite && prevDestLooksWhite != moverIsWhite
 
-        // Quiet moves require edge change on destination.
-        // Captures never hard-reject on low edge diff because Queen-takes-Queen has near-identical outlines.
         if (!isCapture && !toEdgeChanged) return Float.NEGATIVE_INFINITY
 
         val expected = HashSet<Int>(4)
@@ -449,14 +444,14 @@ class BoardVisionTracker {
         var score = 0f
         score += 3.0f + (sqDiff[move.from] * 0.06f).coerceAtMost(1.5f)
         score += if (isCapture) {
-            val toSignal = max(sqDiff[move.to], lumaShift[move.to] * 0.25f)
-            val bonus = if (toEdgeChanged || toColorShifted || toColorFlipped) 2.8f else 1.2f
+            val toSignal = max(sqDiff[move.to], coreShift[move.to] * 0.25f)
+            val bonus = if (toEdgeChanged || toColorShifted || toColorFlipped) 2.8f else 1.4f
             bonus + (toSignal * 0.06f).coerceAtMost(1.5f)
         } else {
             3.0f + (sqDiff[move.to] * 0.06f).coerceAtMost(1.5f)
         }
 
-        score += if (destLooksWhite == moverIsWhite) 2.2f else -2.2f
+        score += if (destLooksWhite == moverIsWhite) 2.2f else -2.0f
 
         val tmpl = pieceTemplates[movedPiece]
         if (tmpl != null) {
@@ -486,7 +481,7 @@ class BoardVisionTracker {
             if (sq !in expected) {
                 val expectedOcc = board.board[sq] != '.'
                 val actualOcc = isSquareOccupied(sq, curr.squares[sq])
-                score -= if (expectedOcc == actualOcc) 0.30f else 2.50f
+                score -= if (expectedOcc == actualOcc) 0.15f else 2.50f
             }
         }
         return score
@@ -497,7 +492,7 @@ class BoardVisionTracker {
         legal1: List<ChessMove>,
         curr: BoardFrame,
         sqDiff: FloatArray,
-        lumaShift: FloatArray,
+        coreShift: FloatArray,
         changed: List<Int>
     ): Pair<List<ChessMove>, Float>? {
         val changedSet = changed.toHashSet()
@@ -505,7 +500,7 @@ class BoardVisionTracker {
 
         var bestPair: List<ChessMove>? = null
         var bestScore = Float.NEGATIVE_INFINITY
-        var bestThreshold = 5.6f
+        var bestThreshold = 5.4f
         var secondScore = Float.NEGATIVE_INFINITY
 
         for (m1 in cand1) {
@@ -535,7 +530,7 @@ class BoardVisionTracker {
                     }
 
                     if (beforeOcc != afterOcc) {
-                        if (sqDiff[sq] <= changeThreshold(sq) && lumaShift[sq] <= captureLumaThreshold(sq)) {
+                        if (sqDiff[sq] <= changeThreshold(sq) && coreShift[sq] <= captureCoreThreshold(sq)) {
                             valid = false
                             break
                         }
@@ -543,7 +538,7 @@ class BoardVisionTracker {
                     } else if (afterOcc) {
                         val looksWhite = looksLikeWhitePiece(sq, curr.squares[sq])
                         score += if (looksWhite == afterPiece.isUpperCase()) 1.8f else -1.8f
-                        if (sqDiff[sq] > changeThreshold(sq) * 0.6f || lumaShift[sq] > captureLumaThreshold(sq)) {
+                        if (sqDiff[sq] > changeThreshold(sq) * 0.6f || coreShift[sq] > captureCoreThreshold(sq)) {
                             score += 0.8f
                         }
                     }
@@ -559,7 +554,7 @@ class BoardVisionTracker {
                     if (sq !in touched) {
                         val expectedOcc = b2.board[sq] != '.'
                         val actualOcc = isSquareOccupied(sq, curr.squares[sq])
-                        score -= if (expectedOcc == actualOcc) 0.30f else 2.50f
+                        score -= if (expectedOcc == actualOcc) 0.15f else 2.50f
                     }
                 }
 
@@ -567,7 +562,7 @@ class BoardVisionTracker {
                     secondScore = bestScore
                     bestScore = score
                     bestPair = listOf(m1, m2)
-                    bestThreshold = if (touched.size <= 3) 4.4f else 5.6f
+                    bestThreshold = if (touched.size <= 3) 4.2f else 5.4f
                 } else if (score > secondScore) {
                     secondScore = score
                 }
@@ -653,26 +648,29 @@ class BoardVisionTracker {
 
     private fun looksLikeWhitePiece(sq: Int, feat: SquareFeature): Boolean {
         val midpoint = if (isLightSquare(sq)) {
-            (whiteOnLightLuma + blackOnLightLuma) * 0.5f
+            (whiteOnLightCore + blackOnLightCore) * 0.5f
         } else {
-            (whiteOnDarkLuma + blackOnDarkLuma) * 0.5f
+            (whiteOnDarkCore + blackOnDarkCore) * 0.5f
         }
-        return feat.centerLuma >= midpoint
+        return feat.coreLuma >= midpoint
     }
 
-    private fun captureLumaThreshold(sq: Int): Float {
+    private fun captureCoreThreshold(sq: Int): Float {
         val spread = if (isLightSquare(sq)) {
-            abs(whiteOnLightLuma - blackOnLightLuma)
+            abs(whiteOnLightCore - blackOnLightCore)
         } else {
-            abs(whiteOnDarkLuma - blackOnDarkLuma)
+            abs(whiteOnDarkCore - blackOnDarkCore)
         }
-        return (spread * 0.16f).coerceIn(10f, 26f)
+        return (spread * 0.22f).coerceIn(12f, 30f)
     }
 
-    private fun meanEdgeDiff(a: BoardFrame, b: BoardFrame): Float {
-        var total = 0f
-        for (sq in 0..63) total += interiorEdgeDiff(a.squares[sq].edgeGrid, b.squares[sq].edgeGrid)
-        return total / 64f
+    private fun maxSquareEdgeDiff(a: BoardFrame, b: BoardFrame): Float {
+        var maxDiff = 0f
+        for (sq in 0..63) {
+            val d = interiorEdgeDiff(a.squares[sq].edgeGrid, b.squares[sq].edgeGrid)
+            if (d > maxDiff) maxDiff = d
+        }
+        return maxDiff
     }
 
     private fun interiorEdgeDiff(a: FloatArray, b: FloatArray): Float {
@@ -703,8 +701,8 @@ class BoardVisionTracker {
 
     companion object {
         private const val GRID = 12
-        private const val MOTION_THRESHOLD = 5.2f
+        private const val SQUARE_MOTION_THRESHOLD = 2.8f
         private const val MIN_SINGLE_MOVE_SCORE = 4.2f
-        private const val DESYNC_RECOVERY_FRAMES = 5
+        private const val DESYNC_RECOVERY_FRAMES = 4
     }
 }
