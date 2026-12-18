@@ -12,8 +12,8 @@ android {
         applicationId = "com.tacticalchess.overlay"
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0-s25ultra"
+        versionCode = 4
+        versionName = "1.2.1-s25ultra"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

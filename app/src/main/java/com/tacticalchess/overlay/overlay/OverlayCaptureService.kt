@@ -349,10 +349,13 @@ class OverlayCaptureService : Service() {
                             BoardCalibration.save(applicationContext, newCal)
                             visionTracker.reset()
                             lastExtractedFrame = null
+                            lastRawCapture = null
                             Log.i(
                                 SERVICE_TAG,
                                 "Grid locked: L=${newCal.leftNorm} T=${newCal.topNorm} R=${newCal.rightNorm} B=${newCal.bottomNorm} white=${newCal.playerIsWhite}"
                             )
+                            // Allow One UI overlay removal animation to finish so dimmed green grid never bleeds into calibration
+                            delay(220L)
                             val cleanFrame = acquireCleanBoardFrameLocked(hideArrows = true)
                             if (cleanFrame != null) {
                                 calibrateAndSyncOpeningLocked(
@@ -361,7 +364,7 @@ class OverlayCaptureService : Service() {
                                     statusPrefix = "Board locked"
                                 )
                             } else {
-                                lastFeedback = "Board locked (${if (newCal.playerIsWhite) "White" else "Black"}). Waiting for frame."
+                                lastFeedback = "Board locked (${if (newCal.playerIsWhite) "White" else "Black"}). Waiting for board."
                                 refreshUiLocked()
                             }
                         }
@@ -389,6 +392,7 @@ class OverlayCaptureService : Service() {
     private fun closeCalibrator() {
         mainHandler.post {
             calibratorView?.let {
+                it.visibility = View.GONE
                 try {
                     windowManager.removeView(it)
                 } catch (_: Exception) {
@@ -804,6 +808,12 @@ class OverlayCaptureService : Service() {
                     lastExtractedFrame = frame
 
                     if (!visionTracker.isCalibrated) {
+                        // Do not poison calibration on a home screen, lobby, or loading screen.
+                        if (uciHistory.isEmpty() &&
+                            visionTracker.detectStartingBoardOrientation(frame, calibration.playerIsWhite) == null
+                        ) {
+                            return@withLock
+                        }
                         calibrateAndSyncOpeningLocked(
                             initialFrame = frame,
                             allowAutoOrientation = uciHistory.isEmpty(),

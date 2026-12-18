@@ -238,6 +238,7 @@ class BoardVisionTracker(
             val rowMinFgX = IntArray(GRID) { GRID }
             val rowMaxFgX = IntArray(GRID) { -1 }
             var fgCount = 0
+            val effectiveFgDist = (FG_DIST_THRESHOLD * min(1f, gain)).coerceIn(14f, FG_DIST_THRESHOLD)
 
             for (gy in 0 until GRID) {
                 val row = gy * GRID
@@ -248,7 +249,7 @@ class BoardVisionTracker(
                     val db = bArr[i] - bgB
                     val dist = sqrt((dr * dr + dg * dg + db * db) / 3f)
                     fgMask[i] = (dist / 80f).coerceIn(0f, 1f)
-                    if (dist >= FG_DIST_THRESHOLD) {
+                    if (dist >= effectiveFgDist) {
                         isFg[i] = true
                         fgCount++
                         if (gx < rowMinFgX[gy]) rowMinFgX[gy] = gx
@@ -352,9 +353,10 @@ class BoardVisionTracker(
         val topIndices = if (currentPlayerIsWhite) 0..15 else 48..63
         val botIndices = if (currentPlayerIsWhite) 48..63 else 0..15
 
-        fun looksOccupiedRaw(sq: Int, f: SquareFeature): Boolean =
-            if (isCalibrated) isSquareOccupied(sq, f)
-            else (f.edgeEnergy >= 10f && f.fgRatio >= 0.10f)
+        // Always use calibration-independent raw thresholds here so a poisoned calibration
+        // (e.g. from a menu/loading screen) can never blind board detection.
+        fun looksOccupiedRaw(f: SquareFeature): Boolean =
+            f.edgeEnergy >= 12f || (f.edgeEnergy >= 8f && f.fgRatio >= 0.10f)
 
         val topLumas = ArrayList<Float>(16)
         val botLumas = ArrayList<Float>(16)
@@ -362,14 +364,14 @@ class BoardVisionTracker(
 
         for (sq in topIndices) {
             val f = frame.squares[sq]
-            if (looksOccupiedRaw(sq, f)) topLumas.add(f.coreLuma)
+            if (looksOccupiedRaw(f)) topLumas.add(f.coreLuma)
         }
         for (sq in botIndices) {
             val f = frame.squares[sq]
-            if (looksOccupiedRaw(sq, f)) botLumas.add(f.coreLuma)
+            if (looksOccupiedRaw(f)) botLumas.add(f.coreLuma)
         }
         for (sq in 16..47) {
-            if (looksOccupiedRaw(sq, frame.squares[sq])) midOcc++
+            if (looksOccupiedRaw(frame.squares[sq])) midOcc++
         }
 
         if (topLumas.size < 13 || botLumas.size < 13 || midOcc > 4) return null

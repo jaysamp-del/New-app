@@ -577,4 +577,29 @@ class BoardVisionTrackerTest {
         assertTrue("Expected NewGameDetected when swapped back to White in Game 3", detectedG3 != null)
         assertTrue("Expected playerIsWhite=true for White Game 3", detectedG3!!.playerIsWhite)
     }
+
+    @Test
+    fun ignoresNonBoardScreensAndRecoversEvenAfterPoisonedCalibration() {
+        val cal = BoardCalibration(0f, 0.275f, 1f, 0.736f, playerIsWhite = true)
+        val tracker = BoardVisionTracker()
+
+        // Blank/menu screen (solid dark gray UI, no chess board)
+        val blankScreen = ByteArray(720 * 1560 * 4) { 0x30.toByte() }
+        val blankFrame = tracker.extractBoardFrame(blankScreen, 720, 1560, 4, 720 * 4, cal)
+        assertEquals(
+            "Non-board screen must not look like a starting chess board",
+            null,
+            tracker.detectStartingBoardOrientation(blankFrame, currentPlayerIsWhite = true)
+        )
+
+        // Even if tracker were calibrated on a blank screen, raw orientation detection still spots a real board!
+        tracker.calibrateFromBoard(ChessBoard.startingPosition(), blankFrame)
+        val realBoardPx = renderChessComScreen(ChessBoard.startingPosition(), cal, chessComGreen)
+        val realFrame = tracker.extractBoardFrame(realBoardPx, 720, 1560, 4, 720 * 4, cal)
+        assertEquals(
+            "detectStartingBoardOrientation must remain immune to poisoned calibration",
+            true,
+            tracker.detectStartingBoardOrientation(realFrame, currentPlayerIsWhite = true)
+        )
+    }
 }
