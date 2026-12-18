@@ -279,7 +279,7 @@ class OverlayCaptureService : Service() {
                         scope.launch {
                             stateMutex.withLock {
                                 saveCurrentGameIfNeededLocked()
-                                resetGameStateLocked()
+                                resetGameStateLocked(syncImmediately = true)
                             }
                         }
                     },
@@ -353,16 +353,17 @@ class OverlayCaptureService : Service() {
                                 SERVICE_TAG,
                                 "Grid locked: L=${newCal.leftNorm} T=${newCal.topNorm} R=${newCal.rightNorm} B=${newCal.bottomNorm} white=${newCal.playerIsWhite}"
                             )
-                            // Re-extract immediately after calibrator closes so static screens calibrate right away
                             val cleanFrame = acquireCleanBoardFrameLocked(hideArrows = true)
                             if (cleanFrame != null) {
-                                lastExtractedFrame = cleanFrame
-                                visionTracker.calibrateFromBoard(currentBoard, cleanFrame)
-                                lastFeedback = "Board locked & synced (${if (newCal.playerIsWhite) "White" else "Black"})."
+                                calibrateAndSyncOpeningLocked(
+                                    initialFrame = cleanFrame,
+                                    allowAutoOrientation = uciHistory.isEmpty(),
+                                    statusPrefix = "Board locked"
+                                )
                             } else {
                                 lastFeedback = "Board locked (${if (newCal.playerIsWhite) "White" else "Black"}). Waiting for frame."
+                                refreshUiLocked()
                             }
-                            refreshUiLocked()
                         }
                     }
                 },
@@ -414,7 +415,14 @@ class OverlayCaptureService : Service() {
         )
     }
 
-    private suspend fun resetGameStateLocked() {
+    private suspend fun resetGameStateLocked(
+        forcedPlayerIsWhite: Boolean? = null,
+        syncImmediately: Boolean = false
+    ) {
+        if (forcedPlayerIsWhite != null && calibration.playerIsWhite != forcedPlayerIsWhite) {
+            calibration = calibration.copy(playerIsWhite = forcedPlayerIsWhite)
+            BoardCalibration.save(applicationContext, calibration)
+        }
         currentBoard = ChessBoard.startingPosition()
         boardHistory.clear()
         uciHistory.clear()
@@ -423,8 +431,81 @@ class OverlayCaptureService : Service() {
         pushHistoryEntryLocked()
         visionTracker.reset()
         lastExtractedFrame = null
+
+        if (syncImmediately && imageReader != null) {
+            lastRawCapture = null
+            lastFeedback = "Syncing new game..."
+            refreshUiLocked()
+            val frame = acquireCleanBoardFrameLocked(hideArrows = true)
+            if (frame != null) {
+                calibrateAndSyncOpeningLocked(
+                    initialFrame = frame,
+                    allowAutoOrientation = (forcedPlayerIsWhite == null),
+                    statusPrefix = "New game"
+                )
+                return
+            }
+        }
+
         lastFeedback = "New game ready (${if (calibration.playerIsWhite) "White" else "Black"})"
         lastSnapshot = analyzeSafely(currentBoard)
+        refreshUiLocked()
+    }
+
+    /**
+     * Calibrates on [initialFrame], optionally auto-detects White vs Black orientation from
+     * starting-board pixels, and immediately catches 1-ply or 2-ply opening moves already on
+     * the board (e.g. a White bot playing 1. e4 as soon as Game 2 starts as Black).
+     */
+    private suspend fun calibrateAndSyncOpeningLocked(
+        initialFrame: BoardFrame,
+        allowAutoOrientation: Boolean,
+        statusPrefix: String
+    ) {
+        var frame = initialFrame
+        if (allowAutoOrientation && uciHistory.isEmpty()) {
+            val detectedIsWhite = visionTracker.detectStartingBoardOrientation(frame, calibration.playerIsWhite)
+            if (detectedIsWhite != null && detectedIsWhite != calibration.playerIsWhite) {
+                calibration = calibration.copy(playerIsWhite = detectedIsWhite)
+                BoardCalibration.save(applicationContext, calibration)
+                Log.i(SERVICE_TAG, "Auto-detected board orientation -> ${if (detectedIsWhite) "White" else "Black"}")
+                val raw = lastRawCapture
+                if (raw != null) {
+                    frame = visionTracker.extractBoardFrame(
+                        pixels = raw.pixels,
+                        imgW = raw.width,
+                        imgH = raw.height,
+                        pixelStride = raw.pixelStride,
+                        rowStride = raw.rowStride,
+                        cal = calibration
+                    )
+                }
+            }
+        }
+
+        lastExtractedFrame = frame
+        visionTracker.calibrateFromBoard(currentBoard, frame)
+        val sideLabel = if (calibration.playerIsWhite) "White" else "Black"
+
+        // If 1 or 2 opening moves (e.g. White bot's instant 1. e4) are already on screen,
+        // catch them immediately so currentBoard & Turn:W/B start in sync!
+        val mismatches = visionTracker.countBucketMismatches(currentBoard, frame)
+        if (mismatches in 2..8) {
+            val scanned = visionTracker.rescanBoardFromFrame(currentBoard, frame)
+            val recovery = currentBoard.recoverFromScan(scanned, fallbackWhiteToMove = calibration.playerIsWhite)
+            if (recovery.mode == "1PLY" || recovery.mode == "2PLY") {
+                Log.i(SERVICE_TAG, "$statusPrefix immediately recovered ${recovery.mode}: ${recovery.recoveredMoves.map { it.toUci() }}")
+                for (move in recovery.recoveredMoves) {
+                    applyDetectedMoveLocked(move)
+                }
+                lastFeedback = "$statusPrefix ($sideLabel) | $lastFeedback"
+                refreshUiLocked()
+                return
+            }
+        }
+
+        lastSnapshot = analyzeSafely(currentBoard)
+        lastFeedback = "$statusPrefix ($sideLabel). Ready."
         refreshUiLocked()
     }
 
@@ -473,16 +554,35 @@ class OverlayCaptureService : Service() {
             BoardCalibration.save(applicationContext, calibration)
             visionTracker.reset()
             lastExtractedFrame = null
-            val frame = extractFromLatestOrCachedLocked()
+            lastFeedback = "Switching to ${if (newIsWhite) "White" else "Black"}..."
+            refreshUiLocked()
+
+            val frame = acquireCleanBoardFrameLocked(hideArrows = true)
             if (frame != null) {
-                lastExtractedFrame = frame
-                visionTracker.calibrateFromBoard(currentBoard, frame)
-                lastFeedback = "Side switched to ${if (newIsWhite) "White" else "Black"} & synced."
+                // If user tapped You:B/W on a brand-new game without tapping New first,
+                // save the previous game and reset cleanly to startingPosition instead of
+                // calibrating Game 1's endgame onto Game 2's board.
+                val looksLikeNewBoard = visionTracker.detectStartingBoardOrientation(frame, newIsWhite) == newIsWhite
+                if (looksLikeNewBoard && (boardHistory.size > 1 || currentBoard.gameStatus() != GameStatus.ONGOING)) {
+                    saveCurrentGameIfNeededLocked()
+                    currentBoard = ChessBoard.startingPosition()
+                    boardHistory.clear()
+                    uciHistory.clear()
+                    sanHistory.clear()
+                    moveTelemetry.clear()
+                    pushHistoryEntryLocked()
+                    Log.i(SERVICE_TAG, "togglePlayerSide detected fresh ${if (newIsWhite) "White" else "Black"} game -> auto-reset board")
+                }
+                calibrateAndSyncOpeningLocked(
+                    initialFrame = frame,
+                    allowAutoOrientation = false,
+                    statusPrefix = "Side switched"
+                )
             } else {
                 lastFeedback = "Side switched to ${if (newIsWhite) "White" else "Black"}. Recalibrating."
+                lastSnapshot = analyzeSafely(currentBoard)
+                refreshUiLocked()
             }
-            lastSnapshot = analyzeSafely(currentBoard)
-            refreshUiLocked()
         }
     }
 
@@ -502,10 +602,39 @@ class OverlayCaptureService : Service() {
             lastExtractedFrame = frame
 
             if (!visionTracker.isCalibrated) {
-                visionTracker.calibrateFromBoard(currentBoard, frame)
-                lastSnapshot = analyzeSafely(currentBoard)
-                lastFeedback = "Board calibrated (${if (calibration.playerIsWhite) "White" else "Black"}). Ready."
-                refreshUiLocked()
+                calibrateAndSyncOpeningLocked(
+                    initialFrame = frame,
+                    allowAutoOrientation = uciHistory.isEmpty(),
+                    statusPrefix = "Board calibrated"
+                )
+                return@withLock
+            }
+
+            // If the user started a new game (or swapped White <-> Black) and tapped Refresh,
+            // detect the fresh starting board & new orientation instead of corrupting via FULL_RESCAN.
+            val detectedStartIsWhite = visionTracker.detectStartingBoardOrientation(frame, calibration.playerIsWhite)
+            val currentMismatches = visionTracker.countBucketMismatches(currentBoard, frame)
+            val orientationFlipped = detectedStartIsWhite != null && detectedStartIsWhite != calibration.playerIsWhite
+            val newGameAfterOld = detectedStartIsWhite != null &&
+                (currentBoard.gameStatus() != GameStatus.ONGOING || currentMismatches >= 20)
+            if (orientationFlipped || newGameAfterOld) {
+                Log.i(
+                    SERVICE_TAG,
+                    "Refresh detected new/flipped board (detectedWhite=$detectedStartIsWhite, mismatches=$currentMismatches)"
+                )
+                saveCurrentGameIfNeededLocked()
+                currentBoard = ChessBoard.startingPosition()
+                boardHistory.clear()
+                uciHistory.clear()
+                sanHistory.clear()
+                moveTelemetry.clear()
+                pushHistoryEntryLocked()
+                visionTracker.reset()
+                calibrateAndSyncOpeningLocked(
+                    initialFrame = frame,
+                    allowAutoOrientation = true,
+                    statusPrefix = "Refreshed new game"
+                )
                 return@withLock
             }
 
@@ -673,7 +802,17 @@ class OverlayCaptureService : Service() {
                     if (calibratorView != null) return@withLock
                     val frame = extractFromLatestOrCachedLocked() ?: return@withLock
                     lastExtractedFrame = frame
-                    when (val res = visionTracker.processFrame(currentBoard, frame)) {
+
+                    if (!visionTracker.isCalibrated) {
+                        calibrateAndSyncOpeningLocked(
+                            initialFrame = frame,
+                            allowAutoOrientation = uciHistory.isEmpty(),
+                            statusPrefix = "Board synced"
+                        )
+                        return@withLock
+                    }
+
+                    when (val res = visionTracker.processFrame(currentBoard, frame, calibration.playerIsWhite)) {
                         is VisionResult.Calibrated -> {
                             val sideLabel = if (calibration.playerIsWhite) "White" else "Black"
                             lastFeedback = "Board synced ($sideLabel). Ready."
@@ -686,6 +825,36 @@ class OverlayCaptureService : Service() {
                         }
                         is VisionResult.Desynced -> {
                             applyRecoveryLocked(res.scannedBoard, isAuto = true)
+                        }
+                        is VisionResult.NewGameDetected -> {
+                            Log.i(SERVICE_TAG, "Auto-detected new game -> playerIsWhite=${res.playerIsWhite}")
+                            saveCurrentGameIfNeededLocked()
+                            if (calibration.playerIsWhite != res.playerIsWhite) {
+                                calibration = calibration.copy(playerIsWhite = res.playerIsWhite)
+                                BoardCalibration.save(applicationContext, calibration)
+                            }
+                            currentBoard = ChessBoard.startingPosition()
+                            boardHistory.clear()
+                            uciHistory.clear()
+                            sanHistory.clear()
+                            moveTelemetry.clear()
+                            pushHistoryEntryLocked()
+                            visionTracker.reset()
+                            val orientedFrame = lastRawCapture?.let { raw ->
+                                visionTracker.extractBoardFrame(
+                                    pixels = raw.pixels,
+                                    imgW = raw.width,
+                                    imgH = raw.height,
+                                    pixelStride = raw.pixelStride,
+                                    rowStride = raw.rowStride,
+                                    cal = calibration
+                                )
+                            } ?: frame
+                            calibrateAndSyncOpeningLocked(
+                                initialFrame = orientedFrame,
+                                allowAutoOrientation = false,
+                                statusPrefix = "New game"
+                            )
                         }
                         else -> Unit
                     }

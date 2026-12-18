@@ -490,4 +490,91 @@ class BoardVisionTrackerTest {
         assertTrue("Expected 2-ply recapture exd5 Qxd5 detected under 25% dimming, got $res", res is VisionResult.MovesDetected)
         assertEquals(listOf("e4d5", "d8d5"), (res as VisionResult.MovesDetected).moves.map { it.toUci() })
     }
+
+    @Test
+    fun autoDetectsNewGameSwappedToBlackWithInstantBotMoveOneAndTracksFullBlackGame() {
+        val calWhite = BoardCalibration(0f, 0.275f, 1f, 0.736f, playerIsWhite = true)
+        val calBlack = calWhite.copy(playerIsWhite = false)
+        val tracker = BoardVisionTracker()
+
+        // Game 1: Play as White
+        var game1Board = ChessBoard.startingPosition()
+        val g1StartFrame = tracker.extractBoardFrame(
+            renderChessComScreen(game1Board, calWhite, chessComGreen), 720, 1560, 4, 720 * 4, calWhite
+        )
+        assertTrue(tracker.processFrame(game1Board, g1StartFrame, currentPlayerIsWhite = true) is VisionResult.Calibrated)
+        for (uci in listOf("e2e4", "e7e5", "g1f3", "b8c6")) {
+            val m = game1Board.uciToMove(uci)!!
+            val next = game1Board.makeMove(m)
+            val rgba = renderChessComScreen(next, calWhite, chessComGreen, highlightSquares = setOf(m.from, m.to))
+            val r = feedSettledMove(tracker, game1Board, rgba, calWhite)
+            assertTrue("Game 1 move $uci failed: $r", r is VisionResult.MovesDetected)
+            game1Board = next
+        }
+
+        // Game 2 starts on Chess.com: User is swapped to BLACK AND White bot immediately plays 1. e4!
+        val g2Start = ChessBoard.startingPosition()
+        val botE4 = g2Start.uciToMove("e2e4")!!
+        val g2AfterE4 = g2Start.makeMove(botE4)
+        val g2Pixels = renderChessComScreen(
+            g2AfterE4, calBlack, chessComGreen, highlightSquares = setOf(botE4.from, botE4.to)
+        )
+
+        // Tracker is STILL using Game 1's calWhite — feed settled frames and verify automatic NewGameDetected(false)!
+        val g2FrameOldCal = tracker.extractBoardFrame(g2Pixels, 720, 1560, 4, 720 * 4, calWhite)
+        var detectedNewGame: VisionResult.NewGameDetected? = null
+        for (tick in 0 until 4) {
+            val res = tracker.processFrame(game1Board, g2FrameOldCal, currentPlayerIsWhite = true)
+            if (res is VisionResult.NewGameDetected) {
+                detectedNewGame = res
+                break
+            }
+        }
+        assertTrue("Expected NewGameDetected when swapped to Black in Game 2", detectedNewGame != null)
+        assertFalse("Expected playerIsWhite=false for Black Game 2", detectedNewGame!!.playerIsWhite)
+
+        // Now re-extract with calBlack, reset & robustly calibrate on startingPosition() even though 1. e4 is ALREADY on screen!
+        tracker.reset()
+        val g2FrameBlack = tracker.extractBoardFrame(g2Pixels, 720, 1560, 4, 720 * 4, calBlack)
+        assertEquals(
+            "Uncalibrated orientation detector must identify Black board with 1. e4 played",
+            false,
+            tracker.detectStartingBoardOrientation(g2FrameBlack, currentPlayerIsWhite = false)
+        )
+        tracker.calibrateFromBoard(g2Start, g2FrameBlack)
+        assertEquals("Only e2 and e4 should mismatch startingPosition", 2, tracker.countBucketMismatches(g2Start, g2FrameBlack))
+
+        // Immediate recovery catches White bot's 1. e4 cleanly!
+        val scanned = tracker.rescanBoardFromFrame(g2Start, g2FrameBlack)
+        val recovery = g2Start.recoverFromScan(scanned, fallbackWhiteToMove = false)
+        assertEquals("1PLY", recovery.mode)
+        assertEquals(listOf("e2e4"), recovery.recoveredMoves.map { it.toUci() })
+
+        // Continue playing Game 2 as Black (Sicilian Defense: 1... c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6)
+        var g2Board = recovery.board
+        assertFalse("After bot's 1. e4, it must be Black's turn", g2Board.whiteToMove)
+        for (uci in listOf("c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4", "g8f6")) {
+            val m = g2Board.uciToMove(uci)!!
+            val next = g2Board.makeMove(m)
+            val rgba = renderChessComScreen(next, calBlack, chessComGreen, highlightSquares = setOf(m.from, m.to))
+            val res = feedSettledMove(tracker, g2Board, rgba, calBlack)
+            assertTrue("Game 2 (Black) move $uci failed: $res", res is VisionResult.MovesDetected)
+            assertEquals(listOf(uci), (res as VisionResult.MovesDetected).moves.map { it.toUci() })
+            g2Board = next
+        }
+
+        // Game 3: Swapped back to WHITE -> verify NewGameDetected(playerIsWhite = true)!
+        val g3Pixels = renderChessComScreen(ChessBoard.startingPosition(), calWhite, chessComGreen)
+        val g3FrameOldBlackCal = tracker.extractBoardFrame(g3Pixels, 720, 1560, 4, 720 * 4, calBlack)
+        var detectedG3: VisionResult.NewGameDetected? = null
+        for (tick in 0 until 4) {
+            val res = tracker.processFrame(g2Board, g3FrameOldBlackCal, currentPlayerIsWhite = false)
+            if (res is VisionResult.NewGameDetected) {
+                detectedG3 = res
+                break
+            }
+        }
+        assertTrue("Expected NewGameDetected when swapped back to White in Game 3", detectedG3 != null)
+        assertTrue("Expected playerIsWhite=true for White Game 3", detectedG3!!.playerIsWhite)
+    }
 }

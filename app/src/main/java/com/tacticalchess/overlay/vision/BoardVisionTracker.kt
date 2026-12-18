@@ -31,6 +31,7 @@ sealed class VisionResult {
     data object UnstableOrOccluded : VisionResult()
     data class MovesDetected(val moves: List<ChessMove>, val confidence: Float) : VisionResult()
     data class Desynced(val scannedBoard: CharArray) : VisionResult()
+    data class NewGameDetected(val playerIsWhite: Boolean) : VisionResult()
 }
 
 class BoardVisionTracker(
@@ -55,6 +56,7 @@ class BoardVisionTracker(
     private var lastRawFrame: BoardFrame? = null
     private var stableCount: Int = 0
     private var desyncStableCount: Int = 0
+    private var newGameStableCount: Int = 0
     var isCalibrated: Boolean = false
         private set
 
@@ -65,6 +67,7 @@ class BoardVisionTracker(
         lastRawFrame = null
         stableCount = 0
         desyncStableCount = 0
+        newGameStableCount = 0
         isCalibrated = false
     }
 
@@ -79,6 +82,7 @@ class BoardVisionTracker(
         }
         stableCount = 0
         desyncStableCount = 0
+        newGameStableCount = 0
     }
 
     fun extractBoardFrame(
@@ -336,103 +340,141 @@ class BoardVisionTracker(
         return BoardFrame(features, meanBoardLuma)
     }
 
+    /**
+     * Detects whether [frame] shows a starting (or 1-to-2-move opening) board and returns
+     * `true` if White pieces are on the bottom (player is White), `false` if Black pieces
+     * are on the bottom (player is Black), or `null` if the frame does not clearly show an
+     * opening setup.
+     *
+     * [currentPlayerIsWhite] must match the orientation used when [frame] was extracted.
+     */
+    fun detectStartingBoardOrientation(frame: BoardFrame, currentPlayerIsWhite: Boolean): Boolean? {
+        val topIndices = if (currentPlayerIsWhite) 0..15 else 48..63
+        val botIndices = if (currentPlayerIsWhite) 48..63 else 0..15
+
+        fun looksOccupiedRaw(sq: Int, f: SquareFeature): Boolean =
+            if (isCalibrated) isSquareOccupied(sq, f)
+            else (f.edgeEnergy >= 10f && f.fgRatio >= 0.10f)
+
+        val topLumas = ArrayList<Float>(16)
+        val botLumas = ArrayList<Float>(16)
+        var midOcc = 0
+
+        for (sq in topIndices) {
+            val f = frame.squares[sq]
+            if (looksOccupiedRaw(sq, f)) topLumas.add(f.coreLuma)
+        }
+        for (sq in botIndices) {
+            val f = frame.squares[sq]
+            if (looksOccupiedRaw(sq, f)) botLumas.add(f.coreLuma)
+        }
+        for (sq in 16..47) {
+            if (looksOccupiedRaw(sq, frame.squares[sq])) midOcc++
+        }
+
+        if (topLumas.size < 13 || botLumas.size < 13 || midOcc > 4) return null
+
+        val topMed = percentile(topLumas, 0.50f)
+        val botMed = percentile(botLumas, 0.50f)
+        if (abs(botMed - topMed) < 45f) return null
+        return botMed > topMed
+    }
+
+    fun countBucketMismatches(board: ChessBoard, frame: BoardFrame): Int {
+        var mismatches = 0
+        for (sq in 0..63) {
+            val expectedPiece = board.board[sq]
+            val expectedBucket = when {
+                expectedPiece == '.' -> 0
+                expectedPiece.isUpperCase() -> 1
+                else -> 2
+            }
+            val actualOcc = isSquareOccupied(sq, frame.squares[sq])
+            val actualBucket = when {
+                !actualOcc -> 0
+                looksLikeWhitePiece(sq, frame.squares[sq]) -> 1
+                else -> 2
+            }
+            if (expectedBucket != actualBucket) mismatches++
+        }
+        return mismatches
+    }
+
     fun calibrateFromBoard(board: ChessBoard, frame: BoardFrame) {
         pieceEdgeTemplates.clear()
         pieceFgTemplates.clear()
         val counts = HashMap<Char, Int>()
 
-        var eLightSum = 0f; var eLightCnt = 0; var eLightMax = 0f
-        var eDarkSum = 0f; var eDarkCnt = 0; var eDarkMax = 0f
-        var oLightSum = 0f; var oLightCnt = 0; var oLightMin = Float.MAX_VALUE
-        var oDarkSum = 0f; var oDarkCnt = 0; var oDarkMin = Float.MAX_VALUE
+        val eLightEdges = ArrayList<Float>(16)
+        val eDarkEdges = ArrayList<Float>(16)
+        val oLightEdges = ArrayList<Float>(16)
+        val oDarkEdges = ArrayList<Float>(16)
+        val eFgs = ArrayList<Float>(32)
+        val oFgs = ArrayList<Float>(32)
 
-        var eFgMax = 0f; var oFgMin = Float.MAX_VALUE
-
-        var wLightSum = 0f; var wLightCnt = 0
-        var bLightSum = 0f; var bLightCnt = 0
-        var wDarkSum = 0f; var wDarkCnt = 0
-        var bDarkSum = 0f; var bDarkCnt = 0
+        val wLightCores = ArrayList<Float>(8)
+        val bLightCores = ArrayList<Float>(8)
+        val wDarkCores = ArrayList<Float>(8)
+        val bDarkCores = ArrayList<Float>(8)
 
         for (sq in 0..63) {
             val p = board.board[sq]
             val feat = frame.squares[sq]
             val light = isLightSquare(sq)
             if (p == '.') {
-                eFgMax = max(eFgMax, feat.fgRatio)
-                if (light) {
-                    eLightSum += feat.edgeEnergy
-                    eLightMax = max(eLightMax, feat.edgeEnergy)
-                    eLightCnt++
-                } else {
-                    eDarkSum += feat.edgeEnergy
-                    eDarkMax = max(eDarkMax, feat.edgeEnergy)
-                    eDarkCnt++
-                }
+                eFgs.add(feat.fgRatio)
+                if (light) eLightEdges.add(feat.edgeEnergy) else eDarkEdges.add(feat.edgeEnergy)
             } else {
-                oFgMin = min(oFgMin, feat.fgRatio)
+                oFgs.add(feat.fgRatio)
                 if (light) {
-                    oLightSum += feat.edgeEnergy
-                    oLightMin = min(oLightMin, feat.edgeEnergy)
-                    oLightCnt++
-                    if (p.isUpperCase()) { wLightSum += feat.coreLuma; wLightCnt++ }
-                    else { bLightSum += feat.coreLuma; bLightCnt++ }
+                    oLightEdges.add(feat.edgeEnergy)
+                    if (p.isUpperCase()) wLightCores.add(feat.coreLuma) else bLightCores.add(feat.coreLuma)
                 } else {
-                    oDarkSum += feat.edgeEnergy
-                    oDarkMin = min(oDarkMin, feat.edgeEnergy)
-                    oDarkCnt++
-                    if (p.isUpperCase()) { wDarkSum += feat.coreLuma; wDarkCnt++ }
-                    else { bDarkSum += feat.coreLuma; bDarkCnt++ }
+                    oDarkEdges.add(feat.edgeEnergy)
+                    if (p.isUpperCase()) wDarkCores.add(feat.coreLuma) else bDarkCores.add(feat.coreLuma)
                 }
-
-                val edgeAcc = pieceEdgeTemplates.getOrPut(p) { FloatArray(GRID * GRID) }
-                val fgAcc = pieceFgTemplates.getOrPut(p) { FloatArray(GRID * GRID) }
-                for (i in edgeAcc.indices) {
-                    edgeAcc[i] += feat.edgeGrid[i]
-                    fgAcc[i] += feat.fgMask[i]
-                }
-                counts[p] = (counts[p] ?: 0) + 1
-            }
-        }
-        for ((p, acc) in pieceEdgeTemplates) {
-            val c = (counts[p] ?: 1).toFloat()
-            val fgAcc = pieceFgTemplates[p]
-            for (i in acc.indices) {
-                acc[i] /= c
-                if (fgAcc != null) fgAcc[i] /= c
             }
         }
 
-        val eLightMean = if (eLightCnt > 0) eLightSum / eLightCnt else 3f
-        val eDarkMean = if (eDarkCnt > 0) eDarkSum / eDarkCnt else 3f
-        val oLightMean = if (oLightCnt > 0) oLightSum / oLightCnt else 26f
-        val oDarkMean = if (oDarkCnt > 0) oDarkSum / oDarkCnt else 26f
+        // Robust percentiles tolerate 1-2 already-played opening moves (e.g. instant White bot 1. e4
+        // when swapped to Black) without letting a single emptied/filled square corrupt thresholds!
+        val eLightP85 = if (eLightEdges.isNotEmpty()) percentile(eLightEdges, 0.85f) else 3f
+        val eDarkP85 = if (eDarkEdges.isNotEmpty()) percentile(eDarkEdges, 0.85f) else 3f
+        val oLightP15 = if (oLightEdges.isNotEmpty()) percentile(oLightEdges, 0.15f) else 26f
+        val oDarkP15 = if (oDarkEdges.isNotEmpty()) percentile(oDarkEdges, 0.15f) else 26f
 
-        // Clean midpoint between empty max and occupied min (fallback to mean interpolation if noisy)
-        lightOccThreshold = if (eLightCnt > 0 && oLightCnt > 0 && oLightMin > eLightMax + 1.5f) {
-            eLightMax + (oLightMin - eLightMax) * 0.42f
+        val eLightMed = if (eLightEdges.isNotEmpty()) percentile(eLightEdges, 0.50f) else 3f
+        val eDarkMed = if (eDarkEdges.isNotEmpty()) percentile(eDarkEdges, 0.50f) else 3f
+        val oLightMed = if (oLightEdges.isNotEmpty()) percentile(oLightEdges, 0.50f) else 26f
+        val oDarkMed = if (oDarkEdges.isNotEmpty()) percentile(oDarkEdges, 0.50f) else 26f
+
+        lightOccThreshold = if (eLightEdges.isNotEmpty() && oLightEdges.isNotEmpty() && oLightP15 > eLightP85 + 2.0f) {
+            eLightP85 + (oLightP15 - eLightP85) * 0.42f
         } else {
-            (eLightMean + (oLightMean - eLightMean) * 0.38f).coerceAtLeast(5.5f)
+            (eLightMed + (oLightMed - eLightMed) * 0.38f).coerceAtLeast(5.5f)
         }
 
-        darkOccThreshold = if (eDarkCnt > 0 && oDarkCnt > 0 && oDarkMin > eDarkMax + 1.5f) {
-            eDarkMax + (oDarkMin - eDarkMax) * 0.42f
+        darkOccThreshold = if (eDarkEdges.isNotEmpty() && oDarkEdges.isNotEmpty() && oDarkP15 > eDarkP85 + 2.0f) {
+            eDarkP85 + (oDarkP15 - eDarkP85) * 0.42f
         } else {
-            (eDarkMean + (oDarkMean - eDarkMean) * 0.38f).coerceAtLeast(5.5f)
+            (eDarkMed + (oDarkMed - eDarkMed) * 0.38f).coerceAtLeast(5.5f)
         }
 
-        fgOccThreshold = if (oFgMin < Float.MAX_VALUE && oFgMin > eFgMax + 0.04f) {
-            (eFgMax + (oFgMin - eFgMax) * 0.40f).coerceIn(0.09f, 0.24f)
+        val eFgP85 = if (eFgs.isNotEmpty()) percentile(eFgs, 0.85f) else 0.04f
+        val oFgP15 = if (oFgs.isNotEmpty()) percentile(oFgs, 0.15f) else 0.30f
+        fgOccThreshold = if (oFgP15 > eFgP85 + 0.04f) {
+            (eFgP85 + (oFgP15 - eFgP85) * 0.40f).coerceIn(0.09f, 0.24f)
         } else {
             0.14f
         }
 
-        lightChangeThreshold = ((lightOccThreshold - eLightMean) * 0.38f).coerceIn(2.2f, 5.2f)
-        darkChangeThreshold = ((darkOccThreshold - eDarkMean) * 0.38f).coerceIn(2.2f, 5.2f)
+        lightChangeThreshold = ((lightOccThreshold - eLightMed) * 0.38f).coerceIn(2.2f, 5.2f)
+        darkChangeThreshold = ((darkOccThreshold - eDarkMed) * 0.38f).coerceIn(2.2f, 5.2f)
 
-        val calWL = if (wLightCnt > 0) wLightSum / wLightCnt else 230f
-        val calBL = if (bLightCnt > 0) bLightSum / bLightCnt else 65f
-        val calWD = if (wDarkCnt > 0) wDarkSum / wDarkCnt else 225f
-        val calBD = if (bDarkCnt > 0) bDarkSum / bDarkCnt else 65f
+        val calWL = if (wLightCores.isNotEmpty()) percentile(wLightCores, 0.50f) else 230f
+        val calBL = if (bLightCores.isNotEmpty()) percentile(bLightCores, 0.50f) else 65f
+        val calWD = if (wDarkCores.isNotEmpty()) percentile(wDarkCores, 0.50f) else 225f
+        val calBD = if (bDarkCores.isNotEmpty()) percentile(bDarkCores, 0.50f) else 65f
 
         // Guard against inverted calibration if calibrated while the board wasn't visible yet
         if (calWL > calBL + 25f) {
@@ -452,21 +494,46 @@ class BoardVisionTracker(
             logDiag("WARN: Dark-square piece luma separation low (W=$calWD, B=$calBD); using safe defaults")
         }
 
+        // Build piece templates ONLY from squares that genuinely look occupied with the expected color
+        // (prevents an already-emptied e2 square from diluting the White Pawn template).
+        for (sq in 0..63) {
+            val p = board.board[sq]
+            if (p == '.') continue
+            val feat = frame.squares[sq]
+            if (!isSquareOccupied(sq, feat) || looksLikeWhitePiece(sq, feat) != p.isUpperCase()) continue
+            val edgeAcc = pieceEdgeTemplates.getOrPut(p) { FloatArray(GRID * GRID) }
+            val fgAcc = pieceFgTemplates.getOrPut(p) { FloatArray(GRID * GRID) }
+            for (i in edgeAcc.indices) {
+                edgeAcc[i] += feat.edgeGrid[i]
+                fgAcc[i] += feat.fgMask[i]
+            }
+            counts[p] = (counts[p] ?: 0) + 1
+        }
+        for ((p, acc) in pieceEdgeTemplates) {
+            val c = (counts[p] ?: 1).toFloat()
+            val fgAcc = pieceFgTemplates[p]
+            for (i in acc.indices) {
+                acc[i] /= c
+                if (fgAcc != null) fgAcc[i] /= c
+            }
+        }
+
         calibratedBoardLuma = frame.meanBoardLuma
         lastCommittedFrame = frame
         lastRawFrame = frame
         stableCount = 0
         desyncStableCount = 0
+        newGameStableCount = 0
         isCalibrated = true
 
         logDiag(
             String.format(
                 Locale.US,
-                "CALIBRATED: meanLuma=%.1f occ(L=%.1f [eMax=%.1f oMin=%.1f], D=%.1f [eMax=%.1f oMin=%.1f]) " +
+                "CALIBRATED: meanLuma=%.1f occ(L=%.1f [eP85=%.1f oP15=%.1f], D=%.1f [eP85=%.1f oP15=%.1f]) " +
                     "fgOcc=%.2f chg(L=%.1f, D=%.1f) coreL(W=%.1f, B=%.1f) coreD(W=%.1f, B=%.1f)",
                 calibratedBoardLuma,
-                lightOccThreshold, eLightMax, if (oLightCnt > 0) oLightMin else 0f,
-                darkOccThreshold, eDarkMax, if (oDarkCnt > 0) oDarkMin else 0f,
+                lightOccThreshold, eLightP85, oLightP15,
+                darkOccThreshold, eDarkP85, oDarkP15,
                 fgOccThreshold,
                 lightChangeThreshold, darkChangeThreshold,
                 whiteOnLightCore, blackOnLightCore,
@@ -527,12 +594,17 @@ class BoardVisionTracker(
         lastRawFrame = frame
         stableCount = 0
         desyncStableCount = 0
+        newGameStableCount = 0
 
         logDiag(formatBoardDiagnostics(currentBoard, frame, "RESCAN"))
         return rebuilt
     }
 
-    fun processFrame(currentBoard: ChessBoard, frame: BoardFrame): VisionResult {
+    fun processFrame(
+        currentBoard: ChessBoard,
+        frame: BoardFrame,
+        currentPlayerIsWhite: Boolean = true
+    ): VisionResult {
         if (!isCalibrated) {
             calibrateFromBoard(currentBoard, frame)
             return VisionResult.Calibrated
@@ -545,6 +617,7 @@ class BoardVisionTracker(
             if (maxSquareMotion > SQUARE_MOTION_THRESHOLD) {
                 stableCount = 0
                 desyncStableCount = 0
+                newGameStableCount = 0
                 return VisionResult.UnstableOrOccluded
             }
             stableCount++
@@ -580,10 +653,24 @@ class BoardVisionTracker(
             }
         }
 
-        if (changed.size > 20) {
+        // Detect full board flip (White <-> Black) or new game reset (including after checkmate/stalemate)
+        val isGameOverReset = currentBoard.gameStatus() != com.tacticalchess.overlay.chess.GameStatus.ONGOING && changed.size >= 4
+        if (changed.size > 20 || isGameOverReset) {
             desyncStableCount = 0
+            val detectedIsWhite = detectStartingBoardOrientation(frame, currentPlayerIsWhite)
+            if (detectedIsWhite != null) {
+                newGameStableCount++
+                if (newGameStableCount >= NEW_GAME_STABLE_FRAMES) {
+                    newGameStableCount = 0
+                    logDiag("NEW_GAME_DETECTED: detectedPlayerIsWhite=$detectedIsWhite (was $currentPlayerIsWhite, changed=${changed.size})")
+                    return VisionResult.NewGameDetected(detectedIsWhite)
+                }
+            } else {
+                newGameStableCount = 0
+            }
             return VisionResult.UnstableOrOccluded
         }
+        newGameStableCount = 0
 
         if (changed.isNotEmpty()) {
             val legal1 = currentBoard.generateLegalMoves()
@@ -1095,6 +1182,14 @@ class BoardVisionTracker(
         return if (denom > 1e-4f) dot / denom else 0f
     }
 
+    private fun percentile(values: List<Float>, p: Float): Float {
+        if (values.isEmpty()) return 0f
+        val sorted = values.toFloatArray()
+        sorted.sort()
+        val idx = ((sorted.size - 1) * p).toInt().coerceIn(0, sorted.lastIndex)
+        return sorted[idx]
+    }
+
     private fun logDiag(message: String) {
         diagnosticLogger?.invoke(message)
     }
@@ -1105,6 +1200,7 @@ class BoardVisionTracker(
         private const val SQUARE_MOTION_THRESHOLD = 3.0f
         private const val MIN_SINGLE_MOVE_SCORE = 4.2f
         private const val DESYNC_RECOVERY_FRAMES = 3
+        private const val NEW_GAME_STABLE_FRAMES = 2
 
         // 12 background probe points strictly inside [18%..82%] (clear of outer-15% overlay rims/badges
         // and heavily biased toward upper corners where all chess piece silhouettes leave background exposed).
